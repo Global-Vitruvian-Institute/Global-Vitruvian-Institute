@@ -3,14 +3,15 @@
  *
  * The reader is one static page with two kinds of region:
  *
- *   ?note=Breath&stackedNotes=Movement                  the reading stack
+ *   ?note=Breath&course=guide                         the continuous course
+ *   ?note=Breath&stackedNotes=Movement                  the Explore reading stack
  *   ?note=Breath&stackedNotes=Movement&view=account     the full-page account region
  *   ?note=Breath&stackedNotes=Movement&view=settings
  *   ?note=Breath&stackedNotes=Movement&view=admin
  *
- * The reading query parameters and the hash always survive a region change:
- * `view` is the only parameter this module adds or removes, so "Return to notes"
- * is exactly the removal of one key and Back/Forward describe regions.
+ * The reading query parameters and hash survive a region change, including
+ * the Course/Explore presentation. Return removes `view` and `section`; browser
+ * Back/Forward describe both the reading path and account-region visits.
  *
  * There is no DOM, no `history` and no fetch here. The caller owns `location`
  * and `replaceState`, which is what makes the rules testable on their own.
@@ -19,6 +20,7 @@
 export const NOTE_PARAM = 'note';
 export const STACK_PARAM = 'stackedNotes';
 export const VIEW_PARAM = 'view';
+export const COURSE_PARAM = 'course';
 
 export const VIEW_READER = 'reader';
 export const VIEW_ACCOUNT = 'account';
@@ -66,6 +68,7 @@ function stripHash(hash) {
  *   view     the validated region (`reader` for anything unknown)
  *   legacy   the region a reserved id selected, or null
  *   hash     the fragment, without its `#`
+ *   course   true only for the explicit `course=guide` presentation
  *   named    true when the URL named a note at all
  *   changed  true when the URL is not in canonical form — an unknown or
  *            redundant `view`, or a reserved id — so the caller should rewrite
@@ -99,9 +102,12 @@ export function parseViewRoute(search = '', hash = '') {
   // opening the log never overwrites the place the reader will return to.
   const rawSection = params.get('section');
   const section = view === VIEW_ACCOUNT && rawSection === 'activity-history' ? rawSection : null;
-  const changed = Boolean(legacy) || !canonical || (rawSection !== null && rawSection !== section);
+  const rawCourse = params.get(COURSE_PARAM);
+  const course = rawCourse === 'guide';
+  const changed = Boolean(legacy) || !canonical || (rawSection !== null && rawSection !== section)
+    || (rawCourse !== null && !course);
 
-  return { ids, view, legacy, hash: stripHash(hash), section, named, changed };
+  return { ids, view, legacy, hash: stripHash(hash), section, course, named, changed };
 }
 
 /**
@@ -111,11 +117,12 @@ export function parseViewRoute(search = '', hash = '') {
  * `view=reader` is the *absence* of the parameter, so a reading stack has
  * exactly one URL however it was reached.
  */
-export function buildRouteQuery({ ids = [], view = VIEW_READER, hash = '', section = null } = {}) {
+export function buildRouteQuery({ ids = [], view = VIEW_READER, hash = '', section = null, course = false } = {}) {
   const [first, ...rest] = [...ids];
   const params = new URLSearchParams();
   if (first) params.set(NOTE_PARAM, first);
   for (const id of rest) params.append(STACK_PARAM, id);
+  if (course) params.set(COURSE_PARAM, 'guide');
   if (isAccountView(view)) params.set(VIEW_PARAM, view);
   if (view === VIEW_ACCOUNT && section === 'activity-history') params.set('section', section);
   const query = params.toString();

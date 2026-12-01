@@ -44,6 +44,7 @@
     </script>
     <link rel="stylesheet" href="/styles.css">
     <link rel="stylesheet" href="./activity-collection.css">
+    <link rel="stylesheet" href="./course-reader.css">
   </head>
   <body>
     <div class="app">
@@ -82,7 +83,13 @@
         </nav>
       </header>
 
+      <nav class="reading-paths" aria-label="Reading paths">
+        <a id="course-link" data-reading-path="course" href="./?course=guide">Course</a>
+        <a id="explore-link" data-reading-path="explore" href="./" aria-current="page">Explore</a>
+      </nav>
+
       <main class="stack" id="stack" aria-label="Open notes"></main>
+      <main id="course" aria-label="Course" hidden></main>
 
       <!--
         The account region is a whole page beside the reader, not a pane: no

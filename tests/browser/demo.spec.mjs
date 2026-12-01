@@ -118,6 +118,9 @@ async function openPage({
     ...(reducedMotion ? { reducedMotion } : {}),
     ...(colorScheme ? { colorScheme } : {}),
   });
+  // Hermetic even on the first navigation, including archive subdomains.
+  await context.route((url) => url.hostname === 'ourworldindata.org'
+    || url.hostname.endsWith('.ourworldindata.org'), (route) => route.abort());
   if (initScript) await context.addInitScript(initScript);
   if (reading) {
     await context.addInitScript((mode) => {
@@ -172,9 +175,9 @@ async function waitForAccountView(page, view = 'account') {
 /** Open an account view through the header entry and the region's own nav. */
 async function goToView(page, view = 'account') {
   if (!(await accountRegion(page).isVisible())) {
-    // The gear opens Settings; a guest's Log in opens the account tab.
-    if (await page.locator('#login-link').isVisible()) await page.click('#login-link');
-    else await page.click('#settings-button');
+    // The gear is stable while a restored session hides the guest Log in
+    // button asynchronously. Account-specific tests cover Log in separately.
+    await page.click('#settings-button');
     await accountRegion(page).waitFor();
   }
   if ((await currentView(page)) !== view) {
@@ -290,6 +293,408 @@ async function submissionsFor(page, email) {
     return rows.filter((row) => row.accountId === accountId);
   }, account.id);
 }
+
+/* ------------------------------------------------------- course workflows --- */
+const courseLesson = (page, id) => page.locator(`#course .course-lesson[data-note-id="${id}"]`);
+const courseToc = (page, id) => page.locator(`#course .course-toc a[data-note-id="${id}"]`);
+const guestActivities = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('vitruvian.guest-activities') ?? '[]'));
+/** Query the public local-store API, without reaching into the app's state. */
+async function courseAccountData(page, email) {
+  return page.evaluate(async (email) => {
+    const { createDemoStore } = await import(new URL('./demo-store.js', location.href).href);
+    const store = createDemoStore();
+    const account = (await store.listAccounts()).find(account => account.email === email);
+    if (!account) throw new Error(`Missing test account: ${email}`);
+    return {
+      stats: await store.getStats(account.id),
+      submissions: await store.listSubmissions({ accountId: account.id }),
+    };
+  }, email);
+}
+async function settleFrames(page) {
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+}
+async function settleCourse(page, id = null) {
+  await page.locator('#course').waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('#course article.course-note').length === 12 && !document.querySelector('#course [aria-busy="true"]'));
+  if (id) await page.waitForFunction(expected => document.querySelector('#course .course-toc [aria-current="location"]')?.dataset.noteId === expected && new URL(location.href).searchParams.get('note') === expected, id);
+  await settleFrames(page);
+}
+async function assertMainRegion(page, expected) {
+  for (const id of ['course', 'stack', 'account']) assert.equal(await page.locator(`#${id}`).isVisible(), id === expected, `only ${expected} is visible: ${id}`);
+}
+
+for (const prefix of ['', config.projectPath]) {
+  test(`Course mounts source notes and navigates TOC/next/previous/fragments at ${prefix || '/'}`, { skip: !playwright }, async () => {
+    const { context, page, errors } = await openPage({ url: `${prefix}/?course=guide&note=Orientation`, reducedMotion: 'reduce' });
+    try {
+      await settleCourse(page, 'Orientation');
+      await assertMainRegion(page, 'course');
+      const data = await page.evaluate(async () => (await fetch('./notes.json')).json());
+      const chapters = data.bootstrap.curriculum.chapters;
+      const ids = chapters.flatMap(chapter => chapter.notes.map(note => note.id));
+      assert.equal(chapters.length, 8);
+      assert.equal(ids.length, 12);
+      assert.equal(ids[1], 'Finding support');
+      for (const selector of ['article.course-note', '.course-toc a']) assert.deepEqual(await page.locator(`#course ${selector}`).evaluateAll(nodes => nodes.map(node => node.dataset.noteId)), ids);
+      assert.equal(await page.locator('#course .course-chapter').count(), 8);
+      assert.match(await page.locator('#course .course-introduction').innerText(), /browser contacts that external service/);
+      const content = await page.evaluate(notes => [...document.querySelectorAll('#course article.course-note')].map(article => {
+        const source = new DOMParser().parseFromString(notes[article.dataset.noteId].html, 'text/html');
+        return { id: article.dataset.noteId, missing: [...source.querySelectorAll('p,li')].map(node => node.textContent.trim()).filter(text => text && !article.textContent.includes(text)) };
+      }), data.notes);
+      for (const result of content) assert.deepEqual(result.missing, [], result.id);
+      assert.equal(await page.locator('#course .chart-embed iframe').count(), 6);
+      assert.equal(await page.locator('#course .chart-embed button').count(), 0);
+      assert.equal(await page.locator('#explore-link').isVisible(), true);
+      assert.deepEqual(await guestActivities(page), []);
+      await courseLesson(page, 'Orientation').locator('.course-next').click();
+      await settleCourse(page, 'Finding support');
+      const support = courseLesson(page, 'Finding support');
+      assert.match(await support.textContent(), /Optional private activity/);
+      assert.match(await support.textContent(), /No response is collected/);
+      assert.equal(await support.locator('form,textarea,.inline-activity,button.demo-log-activity').count(), 0);
+      assert.equal(await support.getByRole('button', { name: /Log activity/i }).count(), 0);
+      for (const href of ['https://childhelplineinternational.org/helplines/', 'https://learning.nspcc.org.uk/news/why-language-matters/safe-adults', 'https://www.unicef.org/documents/i-support-my-friends', 'https://www.unicef.org/youthledaction/mental-wellness-young-changemaker']) assert.equal(await support.locator(`a[href="${href}"]`).count(), 1);
+      assert.deepEqual(await guestActivities(page), [], 'private reading creates no guest response');
+      await support.locator('.course-previous').click();
+      await settleCourse(page, 'Orientation');
+      await courseToc(page, 'Finding support').click();
+      await settleCourse(page, 'Finding support');
+      assert.equal(await page.locator('#course .course-toc [aria-current]').count(), 1);
+      await page.goto(`${prefix}/?course=guide&note=Orientation#what-brought-you-here`);
+      const offset = () => page.locator('#course .inline-activity-title').evaluate(node => node.getBoundingClientRect().top - document.querySelector('#course').getBoundingClientRect().top);
+      await settleCourse(page, 'Orientation');
+      assert.ok(Math.abs(await offset() - 24) < 3, 'direct fragment positions actual heading');
+      await page.reload();
+      await settleCourse(page, 'Orientation');
+      assert.ok(Math.abs(await offset() - 24) < 3, 'reload positions actual heading');
+      assert.equal(new URL(page.url()).pathname, `${prefix}/`);
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('Course/Explore preserve the current note, ordinary wiki links stay in book, outside links exit, and history works', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?course=guide&note=Orientation', reducedMotion: 'reduce' });
+  try {
+    await settleCourse(page, 'Orientation');
+    await courseToc(page, 'Physical wellness').click();
+    await settleCourse(page, 'Physical wellness');
+    await page.locator('#explore-link').click();
+    await waitForNote(page, 'Physical wellness');
+    await assertMainRegion(page, 'stack');
+    assert.equal(new URL(page.url()).searchParams.has('course'), false);
+    await page.locator('#course-link').click();
+    await settleCourse(page, 'Physical wellness');
+    await courseLesson(page, 'Physical wellness').locator('article a[data-note-id="Movement"]').first().click();
+    await settleCourse(page, 'Movement');
+    await page.goBack();
+    await settleCourse(page, 'Physical wellness');
+    await page.goForward();
+    await settleCourse(page, 'Movement');
+    await courseToc(page, 'Orientation').click();
+    await settleCourse(page, 'Orientation');
+    await courseLesson(page, 'Orientation').locator('article a[data-note-id="Base Note"]').first().click();
+    await waitForNote(page);
+    await assertMainRegion(page, 'stack');
+    assert.equal(new URL(page.url()).searchParams.has('course'), false);
+    assert.equal(new URL(page.url()).searchParams.getAll('stackedNotes').at(-1) ?? new URL(page.url()).searchParams.get('note'), 'Base Note');
+    await page.goBack();
+    await settleCourse(page, 'Orientation');
+    await page.goForward();
+    await waitForNote(page);
+    await assertMainRegion(page, 'stack');
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('Course guest save and activity log preserve exact book position and stable cross-presentation identity', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?course=guide&note=Orientation#what-brought-you-here', reducedMotion: 'reduce' });
+  try {
+    await settleCourse(page, 'Orientation');
+    const block = courseLesson(page, 'Orientation').locator('.inline-activity');
+    await block.locator('textarea').fill('A course response.');
+    await block.getByRole('button', { name: 'Save response' }).click();
+    await block.locator('.inline-activity-status').filter({ hasText: 'Saved on this device' }).waitFor();
+    const [saved] = await guestActivities(page);
+    assert.equal(saved.noteId, 'Orientation#what-brought-you-here');
+    const log = block.locator('.activity-log-link');
+    await log.scrollIntoViewIfNeeded();
+    await settleFrames(page);
+    const before = await page.locator('#course').evaluate(node => node.scrollTop);
+    const readingUrl = page.url();
+    await log.click();
+    await waitForAccountView(page);
+    await assertMainRegion(page, 'account');
+    const route = new URL(page.url());
+    assert.equal(route.searchParams.get('course'), 'guide');
+    assert.equal(route.searchParams.get('section'), 'activity-history');
+    assert.equal(route.hash, '#what-brought-you-here');
+    await page.locator('#account #activity-history').waitFor();
+    await page.locator('#account-back').click();
+    await settleCourse(page, 'Orientation');
+    const returned = new URL(page.url());
+    const original = new URL(readingUrl);
+    returned.searchParams.sort();
+    original.searchParams.sort();
+    assert.equal(returned.href, original.href, 'same reading route regardless of canonical query key order');
+    assert.equal(await page.locator('#course').evaluate(node => node.scrollTop), before);
+    await page.locator('#explore-link').click();
+    await waitForNote(page, 'Orientation');
+    const explored = await waitForInlineForm(page);
+    assert.equal(await explored.locator('textarea').inputValue(), 'A course response.');
+    await explored.locator('textarea').fill('Edited in Explore.');
+    await explored.getByRole('button', { name: 'Save response' }).click();
+    await explored.locator('.inline-activity-status').filter({ hasText: 'Saved on this device' }).waitFor();
+    await page.locator('#course-link').click();
+    await settleCourse(page, 'Orientation');
+    assert.equal(await block.locator('textarea').inputValue(), 'Edited in Explore.', 'a retained pristine Course field follows the Explore save');
+    assert.match(await block.locator('.inline-activity-status').textContent(), /Saved on this device/);
+    await block.locator('textarea').fill('Unsaved Course draft.');
+    await page.locator('#explore-link').click();
+    await waitForNote(page, 'Orientation');
+    const exploredAgain = await waitForInlineForm(page);
+    assert.equal(await exploredAgain.locator('textarea').inputValue(), 'Edited in Explore.');
+    await exploredAgain.locator('textarea').fill('A newer Explore save.');
+    await exploredAgain.getByRole('button', { name: 'Save response' }).click();
+    await exploredAgain.locator('.inline-activity-status').filter({ hasText: 'Saved on this device' }).waitFor();
+    await page.locator('#course-link').click();
+    await settleCourse(page, 'Orientation');
+    assert.equal(await block.locator('textarea').inputValue(), 'Unsaved Course draft.', 'another presentation must not overwrite unsaved typing');
+    assert.match(await block.locator('.inline-activity-status').textContent(), /Unsaved changes/);
+    const rows = await guestActivities(page);
+    assert.equal(rows[0].reflection, 'A newer Explore save.', 'the draft is not implicitly saved');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, saved.id);
+    assert.equal(rows[0].noteId, 'Orientation#what-brought-you-here');
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('signed-in Course/Explore saves refresh pristine retained forms, preserve drafts, and never cross accounts', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?view=account&course=guide&note=Orientation#what-brought-you-here', reducedMotion: 'reduce' });
+  try {
+    const email = 'retained-course@example.com';
+    const body = await waitForAccountView(page);
+    await completeSignIn(body, email);
+    await body.locator('.demo-facts').waitFor();
+    await page.locator('#account-back').click();
+    await settleCourse(page, 'Orientation');
+    const block = courseLesson(page, 'Orientation').locator('.inline-activity');
+    const save = async (control, reflection) => {
+      await control.locator('textarea').fill(reflection);
+      await control.getByRole('button', { name: 'Save for review' }).click();
+      await control.locator('.inline-activity-status').filter({ hasText: 'Saved to your account' }).waitFor();
+    };
+    await save(block, 'Account A Course save.');
+    await page.locator('#explore-link').click();
+    await waitForNote(page, 'Orientation');
+    const explored = await waitForInlineForm(page);
+    // A newly mounted signed-in form does not load prior submissions. Once
+    // both presentations are retained, own saves must sync between them.
+    await save(explored, 'Account A Explore save.');
+    await page.locator('#course-link').click();
+    await settleCourse(page, 'Orientation');
+    assert.equal(await block.locator('textarea').inputValue(), 'Account A Explore save.');
+    assert.match(await block.locator('.inline-activity-status').textContent(), /Saved to your account/);
+    await block.locator('textarea').fill('Account A unsaved Course draft.');
+    await page.locator('#explore-link').click();
+    await waitForNote(page, 'Orientation');
+    await save(await waitForInlineForm(page), 'Account A newer Explore save.');
+    await page.locator('#course-link').click();
+    await settleCourse(page, 'Orientation');
+    assert.equal(await block.locator('textarea').inputValue(), 'Account A unsaved Course draft.');
+    assert.match(await block.locator('.inline-activity-status').textContent(), /Unsaved changes/);
+    const { submissions } = await courseAccountData(page, email);
+    assert.ok(submissions.some(row => row.reflection === 'Account A newer Explore save.'));
+    assert.ok(submissions.every(row => row.noteId === 'Orientation#what-brought-you-here'));
+    assert.ok(!submissions.some(row => row.reflection === 'Account A unsaved Course draft.'));
+
+    await goToView(page);
+    await body.getByRole('button', { name: 'Sign out' }).click();
+    await body.locator('.demo-signin').waitFor();
+    for (const control of [block, inlineActivity(page)]) {
+      assert.equal(await control.locator('textarea').inputValue(), '', 'sign-out clears both retained private fields, including drafts');
+      assert.doesNotMatch(await control.locator('.inline-activity-status').textContent(), /Saved to your account|Pending review/);
+    }
+    const otherEmail = 'other-retained-course@example.com';
+    await completeSignIn(body, otherEmail);
+    await body.locator('.demo-facts').waitFor();
+    await page.locator('#account-back').click();
+    await settleCourse(page, 'Orientation');
+    assert.equal(await block.locator('textarea').inputValue(), '');
+    await page.locator('#explore-link').click();
+    await waitForNote(page, 'Orientation');
+    const otherExplore = await waitForInlineForm(page);
+    assert.equal(await otherExplore.locator('textarea').inputValue(), '');
+    await save(otherExplore, 'Account B only.');
+    await page.locator('#course-link').click();
+    await settleCourse(page, 'Orientation');
+    assert.equal(await block.locator('textarea').inputValue(), 'Account B only.');
+    const other = await courseAccountData(page, otherEmail);
+    assert.ok(other.submissions.length > 0);
+    assert.ok(other.submissions.every(row => row.reflection === 'Account B only.' && row.noteId === 'Orientation#what-brought-you-here'));
+    assert.deepEqual((await courseAccountData(page, email)).submissions, submissions, 'another account cannot modify the first account’s submissions');
+    assert.deepEqual(await guestActivities(page), []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('375px Course contents expands by keyboard and closes on selection without horizontal overflow', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?course=guide&note=Orientation', viewport: { width: 375, height: 812 }, reducedMotion: 'reduce' });
+  try {
+    // The introduction fills the initial phone viewport; no lesson is counted
+    // as read until it is actually visible or selected.
+    await settleCourse(page);
+    const contents = page.locator('#course .course-contents');
+    assert.equal(await contents.evaluate(node => node.open), false);
+    await contents.locator('summary').focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await contents.evaluate(node => node.open), true);
+    await courseToc(page, 'Finding support').focus();
+    await page.keyboard.press('Enter');
+    await settleCourse(page, 'Finding support');
+    assert.equal(await contents.evaluate(node => node.open), false);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+    assert.equal(await page.locator('#course').evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
+    await assertMainRegion(page, 'course');
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+for (const view of ['settings', 'account']) {
+  test(`direct Course ${view} URL returns to book`, { skip: !playwright }, async () => {
+    const { context, page, errors } = await openPage({ url: `/?course=guide&note=Orientation&view=${view}#what-brought-you-here`, reducedMotion: 'reduce' });
+    try {
+      await waitForAccountView(page, view);
+      await assertMainRegion(page, 'account');
+      await page.locator('#account-back').click();
+      await settleCourse(page, 'Orientation');
+      await assertMainRegion(page, 'course');
+      assert.equal(new URL(page.url()).searchParams.get('course'), 'guide');
+      assert.equal(new URL(page.url()).hash, '#what-brought-you-here');
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('Course counts only read notes and resumes visits and time after Explore and account returns', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?view=account&course=guide&note=Orientation', reducedMotion: 'reduce' });
+  try {
+    await page.clock.install();
+    const body = await waitForAccountView(page);
+    await completeSignIn(body, 'course-reader@example.com');
+    await body.locator('.demo-facts').waitFor();
+    await page.locator('#account-back').click();
+    await settleCourse(page, 'Orientation');
+    await page.clock.runFor(1_200);
+    await goToView(page);
+    let { stats } = await courseAccountData(page, 'course-reader@example.com');
+    assert.deepEqual(Object.keys(stats.pages), ['Orientation']);
+    assert.ok(stats.pages.Orientation.count >= 1);
+    assert.ok(stats.activeMs >= 1_200);
+    for (const returnFrom of ['account', 'settings', 'explore']) {
+      if (returnFrom === 'settings') await goToView(page, 'settings');
+      const before = stats;
+      await page.locator('#account-back').click();
+      await settleCourse(page, 'Orientation');
+      if (returnFrom === 'explore') {
+        await page.locator('#explore-link').click();
+        await waitForNote(page, 'Orientation');
+        const inExplore = (await courseAccountData(page, 'course-reader@example.com')).stats;
+        await page.locator('#course-link').click();
+        await settleCourse(page, 'Orientation');
+        await page.clock.runFor(1_200);
+        await goToView(page);
+        stats = (await courseAccountData(page, 'course-reader@example.com')).stats;
+        assert.ok(stats.pages.Orientation.count > inExplore.pages.Orientation.count, 'returning from Explore to the same Course note starts a new visit');
+        assert.ok(stats.activeMs > inExplore.activeMs, 'Course reading time resumes after Explore');
+      } else {
+        await page.clock.runFor(1_200);
+        await goToView(page);
+        stats = (await courseAccountData(page, 'course-reader@example.com')).stats;
+      }
+      assert.deepEqual(Object.keys(stats.pages), ['Orientation'], 'mounting all course lessons does not count unread notes');
+      assert.ok(stats.pages.Orientation.count > before.pages.Orientation.count, `same-note return from ${returnFrom} counts a visit`);
+      assert.ok(stats.activeMs >= before.activeMs + 1_200, `time resumes after ${returnFrom}`);
+    }
+    await page.locator('#account-back').click();
+    await settleCourse(page, 'Orientation');
+    await courseLesson(page, 'Orientation').locator('.course-next').click();
+    await settleCourse(page, 'Finding support');
+    await goToView(page);
+    stats = (await courseAccountData(page, 'course-reader@example.com')).stats;
+    assert.deepEqual(Object.keys(stats.pages).sort(), ['Finding support', 'Orientation']);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('Course module namespaces cross-note IDs/ARIA, retries one failed section, and stops notifications when hidden/disposed', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage();
+  try {
+    await waitForNote(page);
+    await page.evaluate(async () => {
+      const { createCourseReader } = await import(new URL('./course-reader.js', location.href).href);
+      const host = document.createElement('div');
+      host.id = 'course-module-harness';
+      host.style.cssText = 'position:fixed;inset:0;z-index:10000;overflow:auto;height:300px;background:white';
+      document.body.append(host);
+      const calls = [], active = [];
+      let fail = true;
+      const reader = createCourseReader(host, {
+        curriculum: { title: 'Fixture book', chapters: [{ title: 'Chapter', notes: [{ id: 'A', title: 'A' }, { id: 'B', title: 'B' }] }] },
+        hrefForNote: id => `?note=${id}`,
+        loadNote: async id => {
+          calls.push(id);
+          if (id === 'B' && fail) { fail = false; throw new Error('Synthetic single-note failure'); }
+          return { id, html: '<h1 id="same">Title</h1><section aria-labelledby="same" aria-describedby="description"><h2 id="description">Description</h2><label for="answer">Answer</label><input id="answer" aria-describedby="description"><a href="#same">Local heading</a><p style="height:500px">Source prose</p></section>' };
+        },
+        onActiveNote: id => active.push(id),
+      });
+      await reader.ready;
+      window.__courseHarness = { host, reader, calls, active };
+    });
+    const host = page.locator('#course-module-harness');
+    assert.equal(await host.locator('article').count(), 1);
+    assert.equal(await host.locator('.course-error').count(), 1);
+    assert.deepEqual(await page.evaluate(() => window.__courseHarness.active), [], 'mount is not a read notification');
+    await host.getByRole('button', { name: 'Retry B', exact: true }).click();
+    await host.locator('article[data-note-id="B"]').waitFor();
+    const refs = await host.evaluate(node => {
+      const articles = [...node.querySelectorAll('article')];
+      const allIds = [...node.querySelectorAll('[id]')].map(element => element.id);
+      return { unique: new Set(allIds).size === allIds.length,
+        valid: articles.every(article => [...article.querySelectorAll('[aria-labelledby],[aria-describedby],[for],a[href^="#"]')].every(element => {
+          const references = ['aria-labelledby', 'aria-describedby', 'for'].flatMap(attr => (element.getAttribute(attr) || '').split(/\s+/).filter(Boolean));
+          if (element.getAttribute('href')?.startsWith('#')) references.push(element.getAttribute('href').slice(1));
+          return references.every(id => [...article.querySelectorAll('[id]')].some(target => target.id === id));
+        })) };
+    });
+    assert.deepEqual(refs, { unique: true, valid: true });
+    assert.deepEqual(await page.evaluate(() => window.__courseHarness.calls), ['A', 'B', 'B'], 'retry reloads only the failed note');
+    await page.evaluate(() => {
+      const h = window.__courseHarness;
+      h.host.hidden = true;
+      h.active.length = 0;
+      h.reader.navigate('B');
+      h.host.dispatchEvent(new Event('scroll'));
+    });
+    await settleFrames(page);
+    assert.deepEqual(await page.evaluate(() => window.__courseHarness.active), []);
+    await page.evaluate(() => {
+      const h = window.__courseHarness;
+      h.host.hidden = false;
+      h.reader.dispose();
+      h.host.dispatchEvent(new Event('scroll'));
+    });
+    await settleFrames(page);
+    assert.equal(await host.locator('.course-layout').count(), 0);
+    assert.equal(await page.evaluate(() => window.__courseHarness.reader.navigate('A')), false);
+    assert.deepEqual(await page.evaluate(() => window.__courseHarness.active), []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 /* ------------------------------------------------------------------ tests --- */
 
@@ -2454,9 +2859,9 @@ test('the home activity link opens Orientation at its heading, and subjects show
       return offset > -40 && offset < 140;
     });
 
-    // Orientation's body links only to the home page.
+    // Orientation now introduces private support and the course outline too.
     const bodyLinks = orientation.locator('.note-content p a[data-note-id]');
-    assert.deepEqual(await bodyLinks.evaluateAll((nodes) => nodes.map((node) => node.dataset.noteId)), ['Base Note']);
+    assert.deepEqual(await bodyLinks.evaluateAll((nodes) => nodes.map((node) => node.dataset.noteId)), ['Finding support', 'Course', 'Base Note']);
 
     // A subject keeps its id but shows its H1 title.
     await page.goto('/?note=Base Note');
@@ -2606,7 +3011,7 @@ test('page mode follows ordinary links, with browser Back as the path', { skip: 
 test('stacked navigation, Back/Forward, scroll restoration and previews still work', { skip: !playwright }, async () => {
   // The vault notes are short, so a short window is what makes a pane scrollable.
   const { context, page, errors } = await openPage({
-    reading: 'stacked', viewport: { width: 1280, height: 300 }, url: '/?note=Orientation' });
+    reading: 'stacked', reducedMotion: 'reduce', viewport: { width: 1280, height: 300 }, url: '/?note=Orientation' });
   try {
     await waitForNote(page, 'Orientation');
     assert.equal(await paneCount(page), 1);
@@ -2638,15 +3043,20 @@ test('stacked navigation, Back/Forward, scroll restoration and previews still wo
       return Math.abs(top - expected) <= 2;
     }, offset);
 
-    // Hover previews still need a window tall enough for the card. Orientation
-    // links only to the home page now, so the preview path runs through that.
+    // Hover previews still need a window tall enough for the card. Preview
+    // the home link (Orientation also links to support and the course outline).
     // Return the pane to the top first: Playwright's own scroll would race the
     // preview, which dismisses itself on any scroll.
     await page.setViewportSize(config.viewport);
     await firstSheet.evaluate((element) => element.scrollTo({ top: 0 }));
     await page.waitForFunction(() => (document.querySelector('.stack > .pane .pane-sheet')?.scrollTop ?? -1) === 0);
-    await lastPane(page).locator('a.note-link[data-note-id="Base Note"]').first().hover();
-    await page.waitForFunction(() => /looking after yourself/.test(document.querySelector('#preview-content')?.textContent ?? ''));
+    // The new support/course introduction moves this link below the fold.
+    // Finish the scroll before hovering: scroll intentionally dismisses previews.
+    const homePreviewLink = lastPane(page).locator('a.note-link[data-note-id="Base Note"]').first();
+    await homePreviewLink.scrollIntoViewIfNeeded();
+    await settleFrames(page);
+    await homePreviewLink.hover();
+    await page.waitForFunction(() => /guide to looking after yourself/.test(document.querySelector('#preview-content')?.textContent ?? ''));
     assert.ok((await page.locator('#preview-content a[data-note-id]').count()) >= 1);
     assert.deepEqual(errors, []);
   } finally {

@@ -7,6 +7,10 @@ Charts about the world are easier to look at than to picture. These come from [O
 
 The charts load with this page, so opening it fetches them from ourworldindata.org. That request goes to their servers, as any website visit would; nothing you have written here is part of it. You can also follow the link under any chart to read it on their site.
 
+Before drawing a conclusion, read the title, units, date range, and source. Does the chart show a count, a share, or an average? Try comparing two places or two dates, then write a sentence that says only what the chart supports. A difference may raise a question without explaining its cause. A population average is not a description of everyone in that population.
+
+The sections below connect back to the subjects in the guide. You can return to those notes when a measure needs more context, or use [[Activities]] to find an exercise you want to revisit.
+
 ## Population
 
 > [!chart] How many people live in the world

@@ -2,12 +2,16 @@ import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { loadFrontmatterParser, loadVault } from '../reader/src/vault.js';
 import { createRenderer } from '../reader/src/render.js';
+import { buildCurriculum } from '../reader/src/curriculum.js';
 
 const root = resolve(process.env.VAULT_ROOT ?? 'vault');
 const out = resolve(process.env.OUT_DIR ?? 'dist');
 await loadFrontmatterParser();
 const vault = await loadVault(root);
 if (!vault.notes.has('Base Note')) throw new Error('The public home note vault/Base Note.md is missing');
+// Validate the human-edited outline before replacing any build output.
+const curriculum = buildCurriculum(vault);
+for (const warning of vault.warnings) console.warn(warning);
 const render = createRenderer(vault);
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
@@ -39,14 +43,22 @@ function breadcrumbsFor(id) {
   return trail;
 }
 
-const notes = Object.create(null);
-for (const note of vault.noteList()) {
-  // Export only reader fields, never absolute paths, raw frontmatter or Obsidian URLs.
-  const html = render(note)
+function publishedHtml(note, renderer = render) {
+  return renderer(note)
     .replace(/href="\/([^"#]*)(#[^"]*)?"/g, (_, target, fragment = '') =>
       `href="./?note=${encodeURIComponent(decodeURIComponent(target))}${fragment}"`)
     .replace(/src="\/asset\?p=([^"]+)"/g, (_, path) =>
       `src="./assets/${decodeURIComponent(path).split('/').map(encodeURIComponent).join('/')}"`);
+}
+if (curriculum?.introduction) {
+  // The renderer caches by note ID. Use an isolated cache for this excerpt,
+  // retaining Course's identity for relative links without replacing its note.
+  curriculum.introductionHtml = publishedHtml({ id: 'Course', body: curriculum.introduction }, createRenderer(vault));
+}
+const notes = Object.create(null);
+for (const note of vault.noteList()) {
+  // Export only reader fields, never absolute paths, raw frontmatter or Obsidian URLs.
+  const html = publishedHtml(note);
   notes[note.id] = {
     id: note.id, title: note.title, source: 'vault', html,
     text: note.body, obsidianUrl: null,
@@ -67,7 +79,8 @@ for (const asset of vault.assets.values()) {
 const title = 'Vitruvian Institute';
 await writeFile(resolve(out, 'notes.json'), JSON.stringify({
   bootstrap: {
-    app: { title }, vault: { name: title, notes: vault.notes.size, warnings: [] },
+    app: { title }, vault: { name: title, notes: vault.notes.size, warnings: vault.warnings },
+    curriculum,
     defaultNoteId: 'Base Note', aboutNoteId: 'Orientation',
     features: { search: true, random: true, preview: true },
   }, notes,

@@ -44,6 +44,28 @@ test('a reading stack and every account region round-trip', () => {
   }
 });
 
+test('Course survives account/history detours without consuming the reading fragment', () => {
+  for (const view of [VIEW_READER, VIEW_ACCOUNT, VIEW_SETTINGS, VIEW_ADMIN]) {
+    const route = { ids: ['Orientation'], course: true, view,
+      hash: 'what-brought-you-here', section: view === VIEW_ACCOUNT ? 'activity-history' : null };
+    const query = buildRouteQuery(route);
+    const [search, hash] = query.split('#');
+    const parsed = parseViewRoute(search, `#${hash}`);
+    for (const key of ['ids', 'course', 'view', 'hash', 'section']) assert.deepEqual(parsed[key], route[key]);
+    assert.equal(parsed.changed, false);
+    const returned = buildRouteQuery({ ...parsed, view: VIEW_READER });
+    assert.equal(returned, '?note=Orientation&course=guide#what-brought-you-here');
+    assert.equal(new URL(`./${query}`, 'https://example.test/project/').pathname, '/project/');
+  }
+  for (const value of ['', 'Guide', 'other', ' guide ']) {
+    const parsed = parseViewRoute(`?note=Orientation&course=${encodeURIComponent(value)}`);
+    assert.equal(parsed.course, false);
+    assert.equal(parsed.changed, true);
+    assert.equal(buildRouteQuery(parsed), '?note=Orientation');
+  }
+  assert.equal(parseViewRoute('?note=Orientation').course, false);
+});
+
 test('the reading URL never carries a redundant view parameter', () => {
   assert.equal(buildRouteQuery({ ids: ['Breath'], view: VIEW_READER }), '?note=Breath');
   assert.equal(buildRouteQuery({ ids: [], view: VIEW_READER }), '');

@@ -314,18 +314,22 @@ function refreshActivityLogLink(link) {
 
 /** Show the CTA beside a note's legacy `Log activity` control, idempotently. */
 function showActivityLogLinkForNote(noteId) {
-  const log = [...document.querySelectorAll('.demo-log-activity')]
-    .find((node) => node.dataset.noteId === noteId);
-  const wrap = log?.closest('.demo-activity-actions');
-  if (!wrap) return null;
-  let link = wrap.querySelector('.activity-log-link');
-  if (!link) {
-    link = buildActivityLogLink();
-    wrap.append(link);
+  let visibleLink = null;
+  // The same note may be retained in Explore and in the continuous course.
+  for (const log of document.querySelectorAll('.demo-log-activity')) {
+    if (log.dataset.noteId !== noteId) continue;
+    const wrap = log.closest('.demo-activity-actions');
+    if (!wrap) continue;
+    let link = wrap.querySelector('.activity-log-link');
+    if (!link) {
+      link = buildActivityLogLink();
+      wrap.append(link);
+    }
+    link.hidden = false;
+    refreshActivityLogLink(link);
+    if (log.getClientRects().length) visibleLink = link;
   }
-  link.hidden = false;
-  refreshActivityLogLink(link);
-  return link;
+  return visibleLink;
 }
 
 /* --------------------------------------------------- collection lifecycle --- */
@@ -417,6 +421,7 @@ export function createDemoUi({
   }
 
   function notifyChange() {
+    refreshInlineActivities();
     for (const listener of changeListeners) listener();
   }
 
@@ -796,23 +801,20 @@ export function createDemoUi({
 
   /** Add or remove the small “saved on this device” line under an activity. */
   function syncGuestMarker(noteId) {
-    const log = [...document.querySelectorAll('.demo-log-activity')]
-      .find((button) => button.dataset.noteId === noteId);
-    const article = log?.closest('.note-content');
-    if (!article) return;
     const saved = !session && Boolean(guestEntryFor(noteId));
-    let marker = article.querySelector('.demo-guest-marker');
-    if (!saved) {
-      marker?.remove();
-      return;
+    for (const log of document.querySelectorAll('.demo-log-activity')) {
+      if (log.dataset.noteId !== noteId) continue;
+      const article = log.closest('.note-content');
+      if (!article) continue;
+      let marker = article.querySelector('.demo-guest-marker');
+      if (!saved) { marker?.remove(); continue; }
+      if (!marker) {
+        marker = el('p', 'demo-caption demo-guest-marker', 'Saved on this device. Log in to keep it.');
+        log.after(marker);
+      }
     }
-    if (!marker) {
-      marker = el('p', 'demo-caption demo-guest-marker', 'Saved on this device. Log in to keep it.');
-      log.after(marker);
-    }
-    // A restored browser-local entry also offers the log, so the reader can see
-    // the pile without going through the dialog again.
-    showActivityLogLinkForNote(noteId);
+    // Update both presentations of the same browser-local record.
+    if (saved) showActivityLogLinkForNote(noteId);
   }
 
   let guestMergePromise = null;
@@ -1845,10 +1847,13 @@ export function createDemoUi({
     save.textContent = 'Save response';
     privacy.textContent = 'Saved only in this browser until you log in. Clearing browser data removes it.';
     const stored = guestEntryFor(controller.noteId);
+    const wasUnchanged = field.control.value.trim() === (controller.guestSaved ?? '');
     controller.guestSaved = stored?.reflection ?? null;
     login.hidden = !stored;
-    if (!controller.guestHydrated && !field.control.value && controller.guestSaved) {
-      field.control.value = controller.guestSaved;
+    // Course and Explore may retain two controls for one response. Bring a
+    // pristine control up to date, but never replace an unsaved draft.
+    if (!controller.saving && (wasUnchanged || (!controller.guestHydrated && !field.control.value))) {
+      field.control.value = controller.guestSaved ?? '';
     }
     controller.guestHydrated = true;
     if (!controller.saving) status.textContent = controller.guestSaved
@@ -1864,6 +1869,19 @@ export function createDemoUi({
     for (const block of document.querySelectorAll('.inline-activity')) {
       const controller = inlineByBlock.get(block);
       if (controller) refreshInlineActivity(controller);
+    }
+  }
+
+  /** Share this account's successful save between retained presentations only. */
+  function syncInlineSave(controller) {
+    if (!controller.lastSaved || controller.lastSaved.accountId !== session?.id) return;
+    for (const block of document.querySelectorAll('.inline-activity')) {
+      const other = inlineByBlock.get(block);
+      if (!other || other === controller || other.saving || other.noteId !== controller.noteId
+        || other.sessionId !== session.id) continue;
+      const wasUnchanged = other.field.control.value.trim() === (other.lastSaved?.reflection ?? '');
+      if (wasUnchanged) other.field.control.value = controller.lastSaved.reflection;
+      other.lastSaved = { ...controller.lastSaved };
     }
   }
 
@@ -1990,6 +2008,7 @@ export function createDemoUi({
         if (session?.id === account.id) {
           controller.lastSaved = { accountId: account.id, reflection: checked.reflection, status: saved.status };
           field.setError(null);
+          syncInlineSave(controller);
           notifyChange();
         }
       } catch (error) {

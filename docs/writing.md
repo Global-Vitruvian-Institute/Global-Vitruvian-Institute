@@ -1,6 +1,6 @@
 # Writing for the guide
 
-Audience: high-school readers. These are illustrative notes, not a finished curriculum or clinical advice.
+Audience: high-school readers. These are introductory, AI-written drafts, not a finished curriculum or clinical advice. Each new or edited teaching note retains its *AI-written draft.* attribution.
 
 Keep the amount of text small, but use natural, complete sentences. A request for concise development updates is not a request to speak to students in slogans.
 
@@ -20,8 +20,40 @@ Keep the amount of text small, but use natural, complete sentences. A request fo
   ```
 
   The first line is the title, the link is the embed, and the other lines are the caption. Only `ourworldindata.org` and `archive.ourworldindata.org` grapher links are accepted; anything else shows a note with the offending link as plain text instead of a frame. Describe what the chart shows or what to look at, and never invent a number: the chart states its own data, and its title, subtitle and source are visible on Our World in Data.
-- The reader mounts each chart when the note is shown in a pane, and the frame defers its own request until it is near the view. Opening the note therefore contacts ourworldindata.org, which is why [[World data]] says so in its first paragraph. A hover preview renders the card and mounts nothing.
-- Linking notes supports exploration; it does not require a course sequence.
+- The reader mounts each chart when the note is shown in a pane or included in the continuous course, and the frame defers its own request until it is near the view. Opening the note or scrolling through the course can therefore contact ourworldindata.org. Both World data and the course introduction disclose those requests. A hover preview renders the card and mounts nothing.
+- Linking notes supports exploration; the course order is curated, not a prerequisite graph. Keep each note readable on its own, with an explanation before any transition to another subject.
+- Subject hubs should offer a useful example and questions to reason through now, rather than promise what they “will explore.” Aim for about 150–250 words, not a slogan or a long survey.
+- Do not invent effort scores, activity classifications, health promises, diagnoses, or statistics. An observation does not have to show improvement.
+- Emotionally sensitive activities need published expert guidance before drafting and qualified youth mental-health/safeguarding review before facilitated classroom use. See [support-activity.md](support-activity.md) for sources, privacy choices, and outstanding review requirements for Finding support. Do not turn that private exercise into a response form or collect students' support networks.
+
+## Editing the course outline
+
+`vault/Course.md` is the human-editable source of the course manifest and is also an ordinary readable note in Explore. Its structure is:
+
+```md
+# Course title
+
+An optional introduction in Markdown.
+
+## First chapter
+
+- [[Orientation]]
+- [[Intillectual|An optional course label]]
+
+## Another chapter
+
+- [[Physical wellness]]
+```
+
+Use one H1 title, optional introductory paragraphs before the first H2, and H2 chapter headings with flat bullets containing exactly one whole-note wikilink each. Do not use heading fragments, nested lists, or ordered lists for lessons. Use plain-text titles and aliases. Keep the AI-written draft attribution at the end of the outline, outside the introduction. Other prose after the first chapter remains readable in Explore but is not copied into the manifest.
+
+The build exports `bootstrap.curriculum` as `{ title, introduction?, introductionHtml?, chapters: [{ id, title, notes: [{ id, title }] }] }`. `introduction` is Markdown; the build adds `introductionHtml` using the same safe Markdown renderer with a separate cache, so the excerpt cannot replace the complete Course note. Note titles come from the vault's resolved metadata (frontmatter title, first H1, then filename), unless the outline supplies an explicit alias. Note IDs remain the vault-relative paths, not labels or generated slugs. Do not rename existing activity files or the embedded **What brought you here?** prompt to change their display in the course: saved work depends on those identities.
+
+Chapter IDs use `github-slugger` in heading order, including the H1, matching anchors in the readable outline. Repeated chapter headings receive numeric suffixes; changing a heading can change its ID. Moving an unchanged, uniquely named chapter leaves its ID unchanged. Keep headings descriptive and unique when possible.
+
+Only public resolved notes enter the manifest. Missing/private references, references to Base Note or Course, and duplicate resolved note IDs are omitted with build warnings; the first occurrence wins, even if a later alias differs. An invalid outline structure fails the build before the output directory is replaced. A missing or private Course produces `curriculum: null`; an empty course with an H1 is valid and has an empty chapters array. An empty chapter has an empty notes array.
+
+Keep every teaching note in the main vault outline exactly once, including standalone activities and the Activities reference, but not Base Note or Course itself. Adding a new teaching note means adding its wikilink to the outline. A reference to an activity elsewhere in the prose is still just a link, not a second course section or response form. Course and Explore use the same rendered note HTML; no lesson text is copied into the manifest.
 
 ## Sources read for this pass
 

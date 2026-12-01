@@ -411,7 +411,9 @@ test('account views are a separate page region, not panes in the stack', async (
   assert.match(html, /<main class="stack" id="stack"/);
   assert.match(html, /<main class="account" id="account" hidden/);
   assert.match(app, /function showRegion\(view\)/);
-  assert.match(app, /els\.stack\.hidden = account;/);
+  assert.match(html, /<main id="course" aria-label="Course" hidden/);
+  assert.match(app, /els\.stack\.hidden = account \|\| state\.course;/);
+  assert.match(app, /els\.course\.hidden = account \|\| !state\.course;/);
   assert.match(app, /els\.account\.hidden = !account;/);
 
   // The reserved pane ids are still read out of old URLs and migrated, but they
@@ -434,7 +436,7 @@ test('account views are a separate page region, not panes in the stack', async (
 
   // A hidden reader is never measured, and a closed dialog cannot resume it.
   assert.match(app, /tracker\?\.setPaused\(Boolean\(demo\?\.hasOpenDialog\(\)\) \|\| isAccountView\(state\.view\)\);/);
-  assert.match(app, /if \(isAccountView\(state\.view\)\) \{\n\s*tracker\?\.setActiveNote\(null\);/);
+  assert.match(app, /if \(isAccountView\(state\.view\) \|\| state\.course\) \{\n\s*if \(isAccountView\(state\.view\)\) tracker\?\.setActiveNote\(null\);\n\s*return;/);
 
   // Admin navigation uses the same role predicate as the account views: the
   // demo-email shortcut is local-only.
