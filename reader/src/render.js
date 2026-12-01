@@ -10,6 +10,7 @@
 import MarkdownIt from 'markdown-it'
 import GithubSlugger from 'github-slugger'
 import { chartEmbedTarget } from '../public/chart-embed.js'
+import { externalLinkKind, externalLinkSuffix } from '../public/link-treatment.js'
 
 const IMAGE_TARGET = /\.(png|jpe?g|gif|webp|avif|svg)$/i
 // Markdown-it installs this on every instance; captured so the custom image rule
@@ -171,6 +172,7 @@ export function createRenderer(vault, { resolveDesign = () => null } = {}) {
   md.core.ruler.push('rewrite_targets', (state) => {
     const noteId = state.env?.noteId ?? null
     for (const token of state.tokens) {
+      const linkKinds = []
       for (const child of token.children ?? []) {
         if (child.type === 'link_open') {
           const href = child.attrGet('href') ?? ''
@@ -187,15 +189,33 @@ export function createRenderer(vault, { resolveDesign = () => null } = {}) {
             child.attrSet('class', 'design-link')
             child.attrSet('data-design-url', rewritten.href)
           } else if (rewritten.external) {
+            const kind = externalLinkKind(rewritten.href)
+            child.meta = { ...child.meta, externalLinkKind: kind }
             child.attrSet('href', rewritten.href)
-            child.attrSet('rel', 'noreferrer noopener')
-            child.attrSet('target', '_blank')
+            const owned = ['destination', 'external-class']
+            child.attrJoin('class', 'external-link')
+            child.attrSet('data-link-destination', kind)
+            if (!child.attrGet('title')) {
+              child.attrSet('title', kind === 'email'
+                ? 'Opens your email app' : 'External site, opens in a new tab')
+              owned.push('title')
+            }
+            if (kind === 'external') {
+              child.attrSet('rel', 'noreferrer noopener')
+              child.attrSet('target', '_blank')
+              owned.push('rel', 'target')
+            }
+            child.attrSet('data-link-owned', owned.join(' '))
           } else {
             child.attrSet('href', rewritten.href)
             child.attrSet('class', 'note-link')
-            child.attrSet('data-note-id', rewritten.id)
+            if (rewritten.id) child.attrSet('data-note-id', rewritten.id)
             if (rewritten.heading) child.attrSet('data-heading', rewritten.heading)
           }
+          linkKinds.push(child.meta?.externalLinkKind ?? null)
+        }
+        if (child.type === 'link_close') {
+          child.meta = { ...child.meta, externalLinkKind: linkKinds.pop() ?? null }
         }
         if (child.type === 'image') {
           const src = child.attrGet('src') ?? ''
@@ -213,6 +233,9 @@ export function createRenderer(vault, { resolveDesign = () => null } = {}) {
     }
   })
 
+  md.renderer.rules.link_close = (tokens, index, options, env, self) =>
+    externalLinkSuffix(tokens[index].meta?.externalLinkKind ?? null) + self.renderToken(tokens, index, options)
+
   // Remote images are not fetched. The note keeps the reference as a link, so the
   // reader can follow it deliberately instead of a page opening a connection for
   // them. A broken local image is inert text, not a re-requesting `<img src="">`.
@@ -220,7 +243,7 @@ export function createRenderer(vault, { resolveDesign = () => null } = {}) {
     const token = tokens[index]
     if (token.meta?.externalImage) {
       const url = escapeHtml(token.meta.externalImage)
-      return `<a class="note-link external-image" href="${url}" rel="noreferrer noopener" target="_blank">image: <span>${url}</span></a>`
+      return `<a class="note-link external-image external-link" data-link-destination="external" data-link-owned="destination external-class title target rel" title="External site, opens in a new tab" href="${url}" rel="noreferrer noopener" target="_blank">image: <span>${url}</span>${externalLinkSuffix()}</a>`
     }
     if (token.meta?.missingImage) {
       const alt = (token.children ?? []).map((node) => node.content ?? '').join('').trim()
@@ -269,7 +292,7 @@ function chartEmbedHtml(rawTitle, rawBody, inline) {
     head ? `<figcaption class="chart-embed-head">${head}</figcaption>` : '',
     // The reader mounts the frame here, so a hover preview stays static.
     '<div class="chart-embed-body"></div>',
-    `<p class="chart-embed-source">Chart: <a class="chart-embed-link" href="${href}" rel="noreferrer noopener" target="_blank">Our World in Data</a></p>`,
+    `<p class="chart-embed-source">Chart: <a class="chart-embed-link external-link" data-link-destination="external" data-link-owned="destination external-class title target rel" title="External site, opens in a new tab" href="${href}" rel="noreferrer noopener" target="_blank">Our World in Data${externalLinkSuffix()}</a></p>`,
     '</figure>',
   ].filter(Boolean).join('\n')
 }

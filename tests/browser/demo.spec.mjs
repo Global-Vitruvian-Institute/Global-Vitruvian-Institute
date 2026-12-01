@@ -20,6 +20,7 @@ import { promisify } from 'node:util';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { DEMO_VERIFICATION_CODE } from '../../reader/public/demo-model.js';
+import { createRenderer } from '../../reader/src/render.js';
 import { config, repoRoot, resolvePlaywright, baseUrlFor } from '../../playwright.config.mjs';
 
 const run = promisify(execFile);
@@ -121,11 +122,17 @@ async function openPage({
   // Hermetic even on the first navigation, including archive subdomains.
   await context.route((url) => url.hostname === 'ourworldindata.org'
     || url.hostname.endsWith('.ourworldindata.org'), (route) => route.abort());
-  if (initScript) await context.addInitScript(initScript);
+  const appOrigin = new URL(baseUrlFor()).origin;
+  // These fixtures configure our app, not embedded charts or their aborted
+  // error documents (which can have opaque origins and deny storage access).
+  if (initScript) await context.addInitScript({ content:
+    `if (window.top === window && location.origin === ${JSON.stringify(appOrigin)}) { (${initScript.toString()})(); }`,
+  });
   if (reading) {
-    await context.addInitScript((mode) => {
+    await context.addInitScript(({ mode, origin }) => {
+      if (window.top !== window || location.origin !== origin) return;
       localStorage.setItem('vitruvian.reading', mode);
-    }, reading);
+    }, { mode: reading, origin: appOrigin });
   }
   const page = await context.newPage();
   const errors = [];
@@ -140,6 +147,270 @@ async function openPage({
   await page.goto(url);
   return { context, page, errors };
 }
+
+test('external links retain destinations and accessible context in Course, Explore and inert previews', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?course=guide&note=Finding%20support', reducedMotion: 'reduce' });
+  try {
+    await settleCourse(page, 'Finding support');
+    const check = async root => {
+      const link = root.getByRole('link', { name: /Child Helpline International directory.*external site, opens in a new tab/i }).first();
+      assert.equal(await link.getAttribute('href'), 'https://childhelplineinternational.org/helplines/');
+      assert.equal(await link.getAttribute('target'), '_blank');
+      assert.deepEqual(new Set((await link.getAttribute('rel')).split(/\s+/)), new Set(['noopener', 'noreferrer']));
+      assert.equal(await link.locator('.link-external-mark').innerText(), '↗');
+      assert.equal(await link.locator('.link-external-mark').isVisible(), true);
+      assert.equal(await link.locator('[data-link-marker]').count(), 2, 'renderer and runtime share exactly two external markers');
+      return link;
+    };
+    const link = await check(courseLesson(page, 'Finding support'));
+    await context.route('https://childhelplineinternational.org/**', route => route.fulfill({ contentType: 'text/html', body: '<title>Isolated external destination</title>' }));
+    const before = page.url();
+    const popupReady = page.waitForEvent('popup');
+    await link.click();
+    const popup = await popupReady;
+    await popup.waitForLoadState();
+    assert.equal(popup.url(), 'https://childhelplineinternational.org/helplines/');
+    assert.equal(page.url(), before, 'external link must not intercept reader navigation');
+    await popup.close();
+    // With noopener/noreferrer, even an authored named target opens a fresh
+    // context rather than reusing that name. Verify the actual browser action.
+    await link.evaluate(async anchor => {
+      anchor.target = 'reference-window';
+      const { decorateLinkDestinations } = await import('./link-treatment.js');
+      decorateLinkDestinations(anchor);
+    });
+    assert.match(await link.textContent(), /external site, opens in a new tab/);
+    const namedPopups = [];
+    for (let visit = 0; visit < 2; visit++) {
+      const opened = page.waitForEvent('popup');
+      await link.click();
+      const next = await opened;
+      await next.waitForLoadState();
+      assert.equal(await next.evaluate(() => window.opener === null), true);
+      namedPopups.push(next);
+    }
+    assert.notEqual(namedPopups[0], namedPopups[1], 'noopener prevents named-window reuse');
+    for (const opened of namedPopups) await opened.close();
+    await page.locator('#explore-link').click();
+    await waitForNote(page);
+    await check(lastPane(page));
+    await page.goto('/?note=Base%20Note');
+    await waitForNote(page);
+    const preview = page.locator('#preview');
+    const target = lastPane(page).locator('a[data-note-id="World data"]').first();
+    for (let attempt = 0; attempt < 10 && !(await preview.isVisible()); attempt++) {
+      await page.mouse.move(4, 4); await target.hover(); await page.waitForTimeout(200);
+    }
+    await preview.waitFor();
+    await preview.getByRole('link', { name: /Our World in Data.*external site, opens in a new tab/i, includeHidden: true }).first().waitFor();
+    assert.equal(await preview.locator('.chart-embed-source .link-external-mark').count(), 6);
+    assert.equal(await preview.locator('iframe, form, textarea').count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('Explore offshoot markers tell the truth, Back and Course resume exact position, and outline links really exit', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?course=guide&note=Physical%20wellness', reducedMotion: 'reduce' });
+  try {
+    await settleCourse(page, 'Physical wellness');
+    assert.match(await page.locator('#explore-link').innerText(), /Explore.*Leave course/s);
+    const physical = courseLesson(page, 'Physical wellness');
+    const movement = physical.locator('article a[data-note-id="Movement"]').first();
+    assert.equal(await movement.getAttribute('data-link-destination'), 'course');
+    assert.equal(await movement.locator('[data-link-marker]').count(), 0);
+    assert.match(await movement.getAttribute('href'), /course=guide/);
+    await movement.click(); await settleCourse(page, 'Movement');
+    await courseToc(page, 'Physical wellness').click(); await settleCourse(page, 'Physical wellness');
+    const offshoot = physical.getByRole('link', { name: /questions.*Explore.*leaves the course/i }).first();
+    await offshoot.scrollIntoViewIfNeeded();
+    const position = await page.locator('#course').evaluate(node => node.scrollTop);
+    const route = page.url();
+    await offshoot.click(); await waitForNote(page, 'Questions');
+    assert.equal(new URL(page.url()).searchParams.has('course'), false);
+    assert.equal(await lastPane(page).locator('a[data-link-destination="explore"]').count(), 0);
+    await page.goBack(); await settleCourse(page, 'Physical wellness');
+    assert.equal(page.url(), route);
+    assert.equal(await page.locator('#course').evaluate(node => node.scrollTop), position);
+    await offshoot.click(); await waitForNote(page, 'Questions');
+    await page.locator('#course-link').click(); await settleCourse(page, 'Physical wellness');
+    assert.equal(page.url(), route);
+    assert.equal(await page.locator('#course').evaluate(node => node.scrollTop), position);
+    await courseToc(page, 'Intillectual').click(); await settleCourse(page, 'Intillectual');
+    const uncertainty = courseLesson(page, 'Intillectual').getByRole('link', { name: /uncertain.*Explore.*leaves the course/i }).first();
+    assert.equal(await uncertainty.getAttribute('data-link-destination'), 'explore');
+    await uncertainty.click(); await waitForNote(page, 'Uncertainty');
+    assert.equal(new URL(page.url()).searchParams.has('course'), false);
+    await page.locator('#course-link').click(); await settleCourse(page, 'Intillectual');
+    await courseToc(page, 'Orientation').click(); await settleCourse(page, 'Orientation');
+    const outline = courseLesson(page, 'Orientation').getByRole('link', { name: /^course.*Explore.*leaves the course/i }).first();
+    await outline.click(); await waitForNote(page);
+    assert.equal(new URL(page.url()).searchParams.has('course'), false);
+    assert.equal(new URL(page.url()).searchParams.get('note'), 'Course');
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('shared DOM decorator preserves author nodes, handles context transitions and removes stale renderer treatment', { skip: !playwright }, async () => {
+  const { context, page } = await openPage();
+  try {
+    const rendererHtml = createRenderer({ resolveNote: () => null, resolveAsset: () => null })({ id: 'DOM harness', body: '[Renderer *label*](https://example.test/rendered) [Mail *label*](mailto:a@example.test)' });
+    const results = await page.evaluate(async rendererHtml => {
+      const { decorateLinkDestinations: decorate } = await import('./link-treatment.js');
+      const root = document.createElement('div');
+      // Synthetic author fixture: markup insertion belongs to the harness, not the decorator.
+      root.innerHTML = '<a href="https://example.test/a" title="Author title" aria-label="Author label" rel="author"><strong>Nested <em>label</em></strong></a><a href="mailto:a@example.test">Email</a><a href="./?note=Inside" data-note-id="Inside" data-heading="part">Inside</a><a href="./?note=Outside" data-note-id="Outside">Outside</a><a href="#part">Fragment</a>';
+      const [external, email, inside, outside, fragment] = root.children;
+      const author = external.firstChild;
+      for (const anchor of root.children) Object.defineProperty(anchor, 'innerHTML', { set() { throw new Error('Decorator must preserve author nodes, not rewrite innerHTML'); } });
+      const snapshots = [];
+      const record = name => snapshots.push({ name, sameNode: author === external.firstChild, title: external.title, label: external.getAttribute('aria-label'), externalMarkers: external.querySelectorAll('[data-link-marker]').length, emailMarkers: email.querySelectorAll('[data-link-marker]').length, externalTarget: external.target, emailTarget: email.target, insideHref: inside.getAttribute('href'), outside: outside.dataset.linkDestination ?? null, outsideMarkers: outside.querySelectorAll('[data-link-marker]').length, fragment: fragment.dataset.linkDestination ?? null });
+      decorate(root); decorate(root); record('Explore');
+      const course = { courseNoteIds: ['Inside'], hrefForCourseNote: (id, heading) => `?course=guide&note=${id}#${heading}` };
+      decorate(root, course); decorate(root, course); record('Course');
+      decorate(root); decorate(root); record('Explore again');
+      external.href = '#local'; email.href = '/internal'; decorate(root); record('mutated DOM href');
+      const rendererRoot = document.createElement('div');
+      rendererRoot.innerHTML = rendererHtml;
+      root.append(rendererRoot);
+      const [rendered, renderedMail] = rendererRoot.querySelectorAll('a');
+      decorate(root); decorate(root);
+      const renderedCount = rendered.querySelectorAll('[data-link-marker]').length;
+      if (rendered.hasAttribute('data-link-owned') || renderedMail.hasAttribute('data-link-owned')) throw new Error('renderer ownership flags must be consumed on adoption');
+      rendered.href = '#now-internal'; renderedMail.href = '#mail-now-internal'; decorate(root);
+      return { snapshots, renderedCount, staleMail: { destination: renderedMail.dataset.linkDestination ?? null, title: renderedMail.getAttribute('title'), markers: renderedMail.querySelectorAll('[data-link-marker]').length }, stale: { destination: rendered.dataset.linkDestination ?? null, target: rendered.getAttribute('target'), rel: rendered.getAttribute('rel'), markers: rendered.querySelectorAll('[data-link-marker]').length, title: rendered.getAttribute('title') } };
+    }, rendererHtml);
+    for (const row of results.snapshots) {
+      assert.equal(row.sameNode, true, row.name); assert.equal(row.title, 'Author title'); assert.equal(row.label, 'Author label');
+      assert.equal(row.emailTarget, ''); assert.equal(row.fragment, null);
+    }
+    for (const row of results.snapshots.slice(0, 3)) { assert.equal(row.externalMarkers, 2); assert.equal(row.emailMarkers, 1); assert.equal(row.externalTarget, '_blank'); }
+    assert.equal(results.snapshots[1].outside, 'explore'); assert.equal(results.snapshots[1].outsideMarkers, 2);
+    assert.equal(results.snapshots[1].insideHref, '?course=guide&note=Inside#part');
+    for (const row of [results.snapshots[0], results.snapshots[2]]) { assert.equal(row.outside, null); assert.equal(row.outsideMarkers, 0); assert.equal(row.insideHref, './?note=Inside'); }
+    assert.equal(results.snapshots[3].externalMarkers, 0); assert.equal(results.snapshots[3].externalTarget, ''); assert.equal(results.snapshots[3].emailMarkers, 0);
+    assert.equal(results.renderedCount, 2, 'renderer + DOM decoration never duplicates suffixes');
+    assert.deepEqual({ external: results.stale, email: results.staleMail }, { external: { destination: null, target: null, rel: null, markers: 0, title: null }, email: { destination: null, title: null, markers: 0 } }, 'mutated renderer href must not retain misleading external/email treatment');
+  } finally { await context.close(); }
+});
+
+test('DOM ownership preserves authored targets, names and later edits through destination cleanup', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage();
+  try {
+    const rendererHtml = createRenderer({ resolveNote: () => null, resolveAsset: () => null })({ id: 'Titles', body: '[Authored](https://example.test/title "External site, opens in a new tab") [Generated](https://example.test/generated)' });
+    await page.evaluate(async rendererHtml => {
+      const { decorateLinkDestinations: decorate } = await import('./link-treatment.js');
+      const root = document.createElement('div');
+      root.innerHTML = '<span id="author-name">Author named link</span><span id="author-description">Author description</span><span id="later-description">Later description</span><a href="https://example.test/self" target="_self" aria-label="Author label" aria-describedby="author-description"><strong>Nested <em>label</em></strong></a><a href="https://example.test/named" target="author-window" aria-labelledby="author-name" aria-describedby="author-description"><em>Named</em></a><a href="https://example.test/default">Default</a>' + rendererHtml;
+      document.body.append(root);
+      const [self, named, defaultLink, authored, generated] = root.querySelectorAll('a');
+      const authorNode = self.firstChild;
+      const nestedNode = authorNode.firstElementChild;
+      const check = (condition, message) => { if (!condition) throw new Error(message); };
+      const refs = link => (link.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+      const description = link => refs(link).map(id => document.getElementById(id)?.textContent || '').join(' ');
+      check(!authored.getAttribute('data-link-owned').split(/\s+/).includes('title'), 'explicit Markdown title must not be claimed, even if equal to generated default');
+      check(generated.getAttribute('data-link-owned').split(/\s+/).includes('title'), 'generated renderer title is owned');
+      for (let pass = 0; pass < 3; pass++) {
+        decorate(root);
+        check(self.target === '_self' && named.target === 'author-window', 'authored targets survive repeated decoration');
+        check(self.getAttribute('aria-label') === 'Author label' && named.getAttribute('aria-labelledby') === 'author-name', 'authored accessible names remain intact');
+        check(self.firstChild === authorNode && authorNode.firstElementChild === nestedNode, 'nested author nodes retain identity');
+        const ids = [];
+        for (const link of [self, named]) {
+          check(link.querySelectorAll('[data-link-marker]').length === 2, 'markers are rebuilt without duplicates');
+          check(refs(link).includes('author-description') && refs(link).length === 2, 'own description augments author description exactly once');
+          const suffix = link.querySelector('.visually-hidden[data-link-marker]');
+          check(suffix.id && refs(link).includes(suffix.id), 'description references own SR suffix');
+          ids.push(suffix.id);
+          const newContext = link === named; // noopener prevents reuse of the named window.
+          check(/external site/.test(description(link)) && /new tab/.test(description(link)) === newContext, 'announcement follows reserved target and noopener named-target behaviour');
+          check(/example\.test/.test(link.title) && /new tab/.test(link.title) === newContext, 'title displays hostname with truthful action');
+        }
+        check(new Set(ids).size === ids.length, 'own suffix IDs are unique');
+        check(defaultLink.target === '_blank' && /opens in a new tab/.test(defaultLink.textContent), 'absent target defaults to announced new tab');
+      }
+      // Later author edits win over both renderer-adopted and DOM-owned values.
+      self.target = 'later-window'; self.title = 'Later author title'; self.setAttribute('rel', 'author');
+      self.setAttribute('aria-label', 'Later author label');
+      self.setAttribute('aria-describedby', `${self.getAttribute('aria-describedby')} later-description`);
+      generated.title = 'Later renderer author title';
+      decorate(root);
+      check(self.target === 'later-window' && self.title === 'Later author title', 'later target and title survive redecorating');
+      check(/new tab/.test(description(self)), 'later named target announces the new context caused by noopener');
+      for (const link of [self, named, defaultLink, authored, generated]) link.href = 'mailto:a@example.test';
+      decorate(root); decorate(root);
+      check(self.target === 'later-window' && self.getAttribute('rel') === 'author', 'HTTPS to mail removes only owned target/rel additions');
+      check(defaultLink.getAttribute('target') === null && defaultLink.getAttribute('rel') === null, 'default HTTPS attributes cleared for mail');
+      check(defaultLink.title === 'Opens your email app', 'generated title follows mail destination');
+      check(/opens your email app/.test(description(self)) && !/external site|new tab/.test(description(self)), 'named mail link receives correct SR description');
+      for (const link of [self, named, defaultLink, authored, generated]) {
+        check(link.querySelectorAll('[data-link-marker]').length === 1, 'mail has exactly one SR marker');
+        link.href = './?note=Internal';
+      }
+      decorate(root); decorate(root);
+      const clean = () => {
+        for (const link of [self, named, defaultLink, authored, generated]) {
+          check(!link.hasAttribute('data-link-owned') && !link.hasAttribute('data-link-destination'), 'ownership and destination flags cleared');
+          check(!link.classList.contains('external-link') && !link.classList.contains('explore-link'), 'owned classes cleared');
+          check(!link.querySelector('[data-link-marker]'), 'owned markers cleared');
+        }
+        check(refs(self).join(' ') === 'author-description later-description', 'cleanup preserves author description and later additions only');
+        check(refs(named).join(' ') === 'author-description', 'labelledby author description preserved');
+        check(self.getAttribute('aria-label') === 'Later author label' && named.getAttribute('aria-labelledby') === 'author-name', 'author names preserved after cleanup');
+        check(self.title === 'Later author title' && generated.title === 'Later renderer author title', 'later author titles preserved after cleanup');
+        check(authored.title === 'External site, opens in a new tab', 'explicit Markdown title equal to default survives adoption and cleanup');
+        check(!defaultLink.hasAttribute('title') && !defaultLink.hasAttribute('target') && !defaultLink.hasAttribute('rel'), 'owned defaults cleared');
+        check(self.firstChild === authorNode && authorNode.firstElementChild === nestedNode, 'author nodes unchanged after cleanup');
+      };
+      clean();
+      for (const link of [self, named, defaultLink, authored, generated]) link.href = 'https://example.test/again';
+      decorate(root);
+      for (const link of [self, named, defaultLink, authored, generated]) link.removeAttribute('href');
+      decorate(root); decorate(root); clean();
+      root.remove();
+    }, rendererHtml);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('375px dark links fit and concepts are reachable through search and backlinks', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?course=guide&note=Physical%20wellness', viewport: { width: 375, height: 812 }, initScript: () => localStorage.setItem('vitruvian.appearance', 'dark'), reducedMotion: 'reduce' });
+  try {
+    await settleCourse(page, 'Physical wellness');
+    assert.equal(await page.locator('html').getAttribute('data-appearance'), 'dark');
+    const overflow = () => page.evaluate(() => [document.documentElement, ...document.querySelectorAll('#course:not([hidden]), #stack:not([hidden])')].every(node => node.scrollWidth <= node.clientWidth + 1));
+    assert.equal(await overflow(), true);
+    const link = courseLesson(page, 'Physical wellness').getByRole('link', { name: /questions.*Explore.*leaves the course/i }).first();
+    assert.equal(await link.locator('.link-explore-mark').isVisible(), true);
+    const contrast = await link.evaluate(node => {
+      const luminance = color => {
+        const rgb = color.match(/[\d.]+/g).slice(0, 3).map(Number).map(value => {
+          const s = value / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+        });
+        return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+      };
+      let surface = node;
+      while (surface.parentElement && /rgba\([^)]*,\s*0\)$|transparent/.test(getComputedStyle(surface).backgroundColor)) surface = surface.parentElement;
+      const background = luminance(getComputedStyle(surface).backgroundColor);
+      const ratio = element => {
+        const ink = luminance(getComputedStyle(element).color);
+        return (Math.max(ink, background) + 0.05) / (Math.min(ink, background) + 0.05);
+      };
+      return { label: ratio(node), marker: ratio(node.querySelector('.link-explore-mark')) };
+    });
+    assert.ok(contrast.label >= 4.5, `dark link contrast: ${contrast.label}`);
+    assert.ok(contrast.marker >= 4.5, `dark Explore marker contrast: ${contrast.marker}`);
+    await link.click(); await waitForNote(page, 'Questions');
+    assert.ok(await lastPane(page).locator('a[data-note-id="Intillectual"]').count() > 0);
+    assert.ok(await lastPane(page).locator('.backlinks a').count() > 0, 'concept backlinks remain discoverable');
+    assert.equal(await overflow(), true);
+    await page.locator('#search-input').fill('Uncertainty');
+    const result = page.locator('#search-results').getByRole('option', { name: /Uncertainty/i }).first();
+    await result.click(); await waitForNote(page, 'Uncertainty');
+    assert.equal(await overflow(), true);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 const stack = (page) => page.locator('#stack');
 const lastPane = (page) => page.locator('.stack > .pane').last();
@@ -325,6 +596,31 @@ async function assertMainRegion(page, expected) {
 }
 
 for (const prefix of ['', config.projectPath]) {
+  test(`header Course resumes exact fragment and scrolled offset after Explore at ${prefix || '/'}`, { skip: !playwright }, async () => {
+    const { context, page, errors } = await openPage({ url: `${prefix}/?course=guide&note=Orientation#what-brought-you-here`, reducedMotion: 'reduce' });
+    try {
+      await settleCourse(page, 'Orientation');
+      const course = page.locator('#course');
+      const fragmentOffset = await course.evaluate(node => node.scrollTop);
+      await course.evaluate(node => { node.scrollTop += 80; });
+      await settleCourse(page, 'Orientation');
+      const position = await course.evaluate(node => node.scrollTop);
+      const canonical = href => { const url = new URL(href, page.url()); url.searchParams.sort(); return url.href; };
+      const route = canonical(page.url());
+      assert.ok(position > fragmentOffset && position > 0, 'fixture moves past the fragment without leaving Orientation');
+      assert.equal(new URL(route).hash, '#what-brought-you-here');
+      await page.locator('#explore-link').click();
+      await waitForNote(page, 'Orientation');
+      const resume = page.locator('#course-link');
+      assert.equal(canonical(await resume.getAttribute('href')), route, 'header href selects the saved Course fragment even when current Explore note is in Course');
+      await resume.click();
+      await settleCourse(page, 'Orientation');
+      assert.equal(canonical(page.url()), route);
+      assert.equal(await course.evaluate(node => node.scrollTop), position, 'header resumes the exact saved offset, not zero or the fragment heading');
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  });
+
   test(`Course mounts source notes and navigates TOC/next/previous/fragments at ${prefix || '/'}`, { skip: !playwright }, async () => {
     const { context, page, errors } = await openPage({ url: `${prefix}/?course=guide&note=Orientation`, reducedMotion: 'reduce' });
     try {
@@ -340,8 +636,10 @@ for (const prefix of ['', config.projectPath]) {
       assert.equal(await page.locator('#course .course-chapter').count(), 8);
       assert.match(await page.locator('#course .course-introduction').innerText(), /browser contacts that external service/);
       const content = await page.evaluate(notes => [...document.querySelectorAll('#course article.course-note')].map(article => {
-        const source = new DOMParser().parseFromString(notes[article.dataset.noteId].html, 'text/html');
-        return { id: article.dataset.noteId, missing: [...source.querySelectorAll('p,li')].map(node => node.textContent.trim()).filter(text => text && !article.textContent.includes(text)) };
+        const source = new DOMParser().parseFromString(notes[article.dataset.noteId].html, 'text/html').cloneNode(true);
+        const actual = article.cloneNode(true);
+        for (const root of [source, actual]) for (const marker of root.querySelectorAll('[data-link-marker]')) marker.remove();
+        return { id: article.dataset.noteId, missing: [...source.querySelectorAll('p,li')].map(node => node.textContent.trim()).filter(text => text && !actual.textContent.includes(text)) };
       }), data.notes);
       for (const result of content) assert.deepEqual(result.missing, [], result.id);
       assert.equal(await page.locator('#course .chart-embed iframe').count(), 6);
@@ -1824,9 +2122,11 @@ test('a chart card loads its chart with the note, and a hover preview does not',
     assert.match(await frame.getAttribute('sandbox'), /allow-scripts/);
     assert.match(await frame.getAttribute('src'), /^https:\/\/ourworldindata\.org\/grapher\/population-and-demography\?tab=map&/);
     const source = first.locator('.chart-embed-source a');
-    assert.equal(await source.textContent(), 'Our World in Data');
+    assert.equal(await source.textContent(), 'Our World in Data↗ (external site, opens in a new tab)');
+    assert.equal(await source.getAttribute('data-link-destination'), 'external');
+    assert.equal(await source.locator('.link-external-mark[aria-hidden="true"]').count(), 1);
     assert.equal(await source.getAttribute('target'), '_blank');
-    assert.equal(await source.getAttribute('rel'), 'noreferrer noopener');
+    assert.deepEqual(new Set((await source.getAttribute('rel')).split(/\s+/)), new Set(['noreferrer', 'noopener']));
     assert.match(await source.getAttribute('href'), /^https:\/\/ourworldindata\.org\/grapher\/population-and-demography\?tab=map&/);
 
     // Opening the note is what asks for the charts. Each frame defers its own
@@ -2861,7 +3161,7 @@ test('the home activity link opens Orientation at its heading, and subjects show
 
     // Orientation now introduces private support and the course outline too.
     const bodyLinks = orientation.locator('.note-content p a[data-note-id]');
-    assert.deepEqual(await bodyLinks.evaluateAll((nodes) => nodes.map((node) => node.dataset.noteId)), ['Finding support', 'Course', 'Base Note']);
+    assert.deepEqual(await bodyLinks.evaluateAll((nodes) => nodes.map((node) => node.dataset.noteId)), ['Questions', 'Finding support', 'Asking for help', 'Course', 'Base Note', 'Observation and interpretation', 'Privacy and sharing']);
 
     // A subject keeps its id but shows its H1 title.
     await page.goto('/?note=Base Note');

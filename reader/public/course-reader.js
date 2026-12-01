@@ -1,3 +1,5 @@
+import { decorateLinkDestinations } from './link-treatment.js';
+
 // No document/window access until a reader is created; safe to import in Node.
 let readerSequence = 0;
 
@@ -118,6 +120,7 @@ export function createCourseReader(host, {
     if (index + 1 < entries.length) footer.append(noteLink(entries[index + 1], `Next: ${entries[index + 1].title}`, 'course-next'));
     entry.wrapper.append(footer);
   }
+  decorateLinkDestinations(book, { courseNoteIds: byId.keys(), hrefForCourseNote: hrefForNote });
   host.append(layout);
 
   function visible() {
@@ -217,11 +220,7 @@ export function createCourseReader(host, {
     entry.heading.classList.add('course-note-title');
     entry.heading.tabIndex = -1;
     entry.wrapper.setAttribute('aria-labelledby', entry.heading.id);
-    for (const link of article.querySelectorAll('a[data-note-id]')) {
-      if (byId.has(link.dataset.noteId)) {
-        link.href = hrefForNote(link.dataset.noteId, link.dataset.heading || '');
-      }
-    }
+    decorateLinkDestinations(article, { courseNoteIds: byId.keys(), hrefForCourseNote: hrefForNote });
     entry.slot.replaceChildren(article);
     entry.article = article;
     entry.note = note;

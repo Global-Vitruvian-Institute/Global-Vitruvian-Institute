@@ -1,0 +1,43 @@
+.reading-path-hint {
+  margin-inline-start: 7px;
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* Ordinary links keep their existing underline and typography. No pseudo-icons. */
+.link-external-mark {
+  display: inline;
+  margin-inline-start: 0.12em;
+  color: inherit;
+  font-size: min(0.78em, 13px);
+  line-height: 1;
+  vertical-align: baseline;
+  text-decoration: none;
+}
+
+.link-explore-mark {
+  display: inline;
+  margin-inline-start: 0.35em;
+  color: var(--ink-soft, inherit);
+  font-size: min(0.72em, 13px);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  vertical-align: baseline;
+  text-decoration: none;
+}
+
+/* Also works when this stylesheet is used without the main reader stylesheet. */
+.visually-hidden[data-link-marker] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

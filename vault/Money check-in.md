@@ -4,13 +4,13 @@ parents: ["financial wellness"]
 ---
 # Money check-in
 
-It is easy to remember one large purchase and overlook several small ones. Looking at a week of spending gives you a more complete picture.
+It is easy to remember one large purchase and overlook several small ones. Looking at a week of [[Spending choices|spending]] gives you a more complete picture.
 
 Spend about ten minutes listing the money you received and spent over the last seven days. Include cash if you can remember it. A bank statement can help if you have one, but a notebook is enough.
 
-Compare the list with what you expected. Was there anything you had forgotten? What would you choose to spend on again?
+Compare the [[Evidence|list]] with what you expected. Was there anything you had forgotten? What would you choose to spend on again?
 
-If you save a response, describe what you noticed rather than sharing account numbers or other financial details.
+If you save a response, describe what you noticed rather than [[Privacy and sharing|sharing account numbers or other financial details]].
 
 Related: [[financial wellness]], [[Activities]].
 

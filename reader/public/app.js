@@ -17,6 +17,7 @@
 
 import { mountChartEmbeds } from './chart-embed.js';
 import { createCourseReader } from './course-reader.js';
+import { decorateLinkDestinations } from './link-treatment.js';
 import { fetchStatic as fetch } from './static-api.js';
 import { wikipediaArticle } from './wikipedia.js';
 import { designPaneLayout, designContextRequest, designContextHeading } from './design-context.js';
@@ -82,6 +83,8 @@ const state = {
   /** Course and Explore are presentations of the same published notes. */
   course: false,
   courseScrollTop: 0,
+  /** The reading position to return to after an Explore side trip. */
+  courseResume: null,
   /** The reading URL's fragment, so switching regions never drops it. */
   routeHash: '',
   /** Optional account destination, kept separate from the note's fragment. */
@@ -474,7 +477,10 @@ if ('scrollRestoration' in window.history) window.history.scrollRestoration = 'm
 function enterReaderView({ ids, hash = '', heading = null, focusElement = false, focusIndex = null, animate = false }) {
   ++courseNavigationToken;
   const returning = state.view !== VIEW_READER;
-  if (state.course && state.view === VIEW_READER) state.courseScrollTop = courseReader?.capture() ?? 0;
+  if (state.course && state.view === VIEW_READER) {
+    state.courseScrollTop = courseReader?.capture() ?? 0;
+    state.courseResume = { id: state.stack[0], hash: state.routeHash, top: state.courseScrollTop };
+  }
   state.course = false;
   state.accountSection = null;
   state.view = VIEW_READER;
@@ -701,12 +707,22 @@ function goToReader() {
 let courseReader = null;
 let courseNavigationToken = 0;
 
-function syncReadingPaths() {
+function courseDestination() {
   const ids = courseNoteIds();
-  els.courseLink.hidden = !ids.length;
   const current = state.stack.at(-1);
-  els.courseLink.href = stackHref([ids.includes(current) ? current : ids[0]].filter(Boolean), { course: true });
-  els.exploreLink.href = stackHref(state.stack, { course: false });
+  const resume = !state.course && state.courseResume;
+  if (resume && (resume.id === current || !ids.includes(current))) return { ...resume, resume: true };
+  return { id: ids.includes(current) ? current : ids[0], hash: ids.includes(current) ? state.routeHash : '', resume: false };
+}
+
+function syncReadingPaths() {
+  const destination = courseDestination();
+  els.courseLink.hidden = !courseNoteIds().length;
+  els.courseLink.href = stackHref([destination.id].filter(Boolean), { course: true, hash: destination.hash });
+  els.courseLink.title = destination.resume ? 'Return to your place in the course' : 'Read in chapters and sections';
+  els.exploreLink.href = stackHref(state.stack, { course: false, hash: state.routeHash });
+  els.exploreLink.title = state.course ? 'Leave the course and browse connected notes' : 'Browse connected notes';
+  els.exploreLink.querySelector('.reading-path-hint').hidden = !state.course;
   for (const [link, selected] of [[els.courseLink, state.course], [els.exploreLink, !state.course]]) {
     if (selected && state.view === VIEW_READER) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -734,7 +750,10 @@ function activateCourseNote(id) {
 function enterCourseView({ ids, hash = '', focusElement = false }) {
   const token = ++courseNavigationToken;
   const returning = state.view !== VIEW_READER;
-  const restore = Boolean(courseReader && state.course && sameIds(ids, state.stack) && returning);
+  const resume = !state.course && state.courseResume?.id === ids[0] && state.courseResume.hash === hash
+    ? state.courseResume : null;
+  const restore = Boolean(courseReader && ((state.course && sameIds(ids, state.stack) && returning) || resume));
+  const restoreTop = resume?.top ?? state.courseScrollTop;
   if (!state.course && state.view === VIEW_READER) captureReaderPosition();
   dismissPreview();
   closeSearch();
@@ -764,7 +783,7 @@ function enterCourseView({ ids, hash = '', focusElement = false }) {
   courseReader.ready.then(() => {
     if (token !== courseNavigationToken || !state.course || state.view !== VIEW_READER) return;
     courseReader.navigate(ids[0], hash, { focus: focusElement, restore });
-    if (restore) courseReader.restore(state.courseScrollTop);
+    if (restore) courseReader.restore(restoreTop);
   });
 }
 
@@ -966,6 +985,8 @@ async function fillPane(pane, id, index, token, { heading, hash = '', animate })
     renderBreadcrumbs(article, note);
     if (note.source === 'wikipedia') renderWikipediaSource(article, note.sourceUrl);
     renderBacklinks(backlinks, note);
+    decorateLinkDestinations(article);
+    decorateLinkDestinations(backlinks);
     applyNoteTitle(pane, spineTitle, note.title, index);
     // The only hook into note rendering: one control, only when the frontmatter
     // said `activity: true`. Previews and Markdown never reach this path.
@@ -1376,11 +1397,6 @@ function navigateFromPane(index, id, heading) {
     navigateCourse(id, heading || '');
     return;
   }
-  // Course.md is the editable outline; its ordinary wiki link opens the book.
-  if (id === 'Course' && courseNoteIds().length) {
-    navigateCourse(courseNoteIds()[0]);
-    return;
-  }
   dismissPreview();
   closeSearch();
 
@@ -1512,11 +1528,15 @@ function onDocumentClick(event) {
   if (pathLink) {
     event.preventDefault();
     if (pathLink.dataset.readingPath === 'course') {
-      const id = courseNoteIds().includes(state.stack.at(-1)) ? state.stack.at(-1) : courseNoteIds()[0];
-      if (id) navigateCourse(id);
+      if (state.course) goToReader();
+      else {
+        const destination = courseDestination();
+        if (destination.id) navigateCourse(destination.id, destination.hash || '');
+      }
     } else if (state.course) {
       const ids = state.stack.length ? state.stack : [state.bootstrap?.defaultNoteId].filter(Boolean);
-      if (writeRouteUrl(ids, { course: false })) enterReaderView({ ids, focusElement: true });
+      const hash = state.routeHash;
+      if (writeRouteUrl(ids, { course: false, hash })) enterReaderView({ ids, hash, focusElement: true });
     } else goToReader();
     return;
   }
@@ -1772,6 +1792,7 @@ async function fillPreview(id, generation) {
     const note = await getNote(id);
     if (generation !== preview.generation || !preview.visible) return;
     els.previewContent.innerHTML = note.html;
+    decorateLinkDestinations(els.previewContent);
   } catch {
     if (generation !== preview.generation) return;
     dismissPreview();

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadVault, loadFrontmatterParser } from '../reader/src/vault.js';
 import { createRenderer } from '../reader/src/render.js';
+import { externalLinkSuffix } from '../reader/public/link-treatment.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -163,7 +164,7 @@ test('a chart callout renders a card, and the Markdown itself carries no frame',
   assert.match(html, /<figcaption class="chart-embed-head"><p class="chart-embed-title">How many people live in the world<\/p>/);
   assert.match(html, /<p class="chart-embed-text">The United Nations estimates every country each year\. See <a class="note-link" href="\/Base%20Note" data-note-id="Base Note">the home page<\/a>\.<\/p>/);
   assert.match(html, /<div class="chart-embed-body"><\/div>/);
-  assert.match(html, /<a class="chart-embed-link" href="https:\/\/ourworldindata\.org\/grapher\/population-and-demography\?tab=map&amp;country=CHN~IND~USA" rel="noreferrer noopener" target="_blank">Our World in Data<\/a>/);
+  assert.ok(html.includes('<a class="chart-embed-link external-link" data-link-destination="external" data-link-owned="destination external-class title target rel" title="External site, opens in a new tab" href="https://ourworldindata.org/grapher/population-and-demography?tab=map&amp;country=CHN~IND~USA" rel="noreferrer noopener" target="_blank">Our World in Data' + externalLinkSuffix('external') + '</a>'));
   // The link is the embed source, never caption text.
   assert.doesNotMatch(html, /chart-embed-text">[^<]*ourworldindata/);
   // The reader mounts the frame, so the published Markdown holds none: a hover
@@ -348,7 +349,8 @@ test('the build publishes only a boolean activity flag and no raw frontmatter', 
     assert.match(shell, /src="\.\/app\.js"/);
     assert.match(shell, /href="\.\/"/);
     assert.match(shell, /href="\.\/activity-collection\.css"/);
-    for (const asset of ['activity-catalog.js', 'activity-collection.js', 'activity-collection.css', 'chart-embed.js']) {
+    assert.match(shell, /href="\.\/link-treatment\.css"/);
+    for (const asset of ['activity-catalog.js', 'activity-collection.js', 'activity-collection.css', 'chart-embed.js', 'link-treatment.js', 'link-treatment.css']) {
       assert.equal(await readFile(join(out, asset), 'utf8'), await readFile(join('reader/public', asset), 'utf8'),
         `${asset} ships unchanged on the static project path`);
     }

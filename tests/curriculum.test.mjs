@@ -123,7 +123,7 @@ test('fenced examples are not course entries and malformed structure fails valid
   }
 });
 
-test('repository outline includes all teaching notes once and preserves activity/chart identities', async () => {
+test('repository outline includes curated teaching notes once, excludes concepts and preserves activity/chart identities', async () => {
   const vault = await loadVault('vault');
   const course = buildCurriculum(vault);
   const ids = course.chapters.flatMap(chapter => chapter.notes.map(note => note.id));
@@ -134,7 +134,7 @@ test('repository outline includes all teaching notes once and preserves activity
   assert.equal(course.chapters.length, 8);
   assert.equal(ids.length, 12);
   assert.equal(new Set(ids).size, ids.length);
-  assert.deepEqual([...ids].sort(), [...vault.notes.keys()].filter(id => !['Base Note', 'Course'].includes(id)).sort());
+  assert.deepEqual([...ids].sort(), [...vault.notes.values()].filter(note => !['Base Note', 'Course'].includes(note.id) && note.frontmatter.kind !== 'concept').map(note => note.id).sort());
   assert.deepEqual(vault.warnings, []);
   const render = createRenderer(vault);
   assert.match(render(vault.notes.get('Orientation')), /data-activity-title="What brought you here\?" data-activity-id="what-brought-you-here"/);

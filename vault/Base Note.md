@@ -18,6 +18,10 @@ Early on, [[Finding support]] offers an optional private activity about safer so
 - [[financial wellness|Financial wellness]]
 - [[social skills|Social skills]]
 
+## Ideas to follow
+
+[[Attention]] connects learning with noticing your body; [[Habits]] and [[Rest]] look at how a day takes shape. [[Evidence]] and [[Uncertainty]] help with judging explanations, while [[Listening]] and [[Boundaries]] concern how people respond to one another. These short notes are optional paths in Explore, not additional course lessons.
+
 ## Activities
 
 There are a few activities to try as you read:

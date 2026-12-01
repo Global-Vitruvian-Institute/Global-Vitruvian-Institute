@@ -3,13 +3,13 @@ parents: ["Base Note"]
 ---
 # Finding support
 
-Support can mean someone listening, helping with a practical problem, or finding specialist help. People and groups already in your life may help, but family, school, or a safe adult is not available to everyone. Needing support is not a weakness.
+Support can mean someone [[Listening|listening]], helping with a practical problem, or finding specialist help. People and groups already in your life may help, but family, school, or a safe adult is not available to everyone. [[Asking for help|Needing support]] is not a weakness.
 
 ## Optional private activity
 
-Think privately, use optional offline notes, or imagine a fictional person throughout. Skip or stop any part. No response is collected. Do not enter names, contact details, or relationship histories here. When signed in, visits to this note may be saved to your account, including visit counts and timestamps, and accessible to authorised reviewers or administrators. These records do not show whether you did the activity.
+Think privately, use optional offline notes, or imagine a fictional person throughout. Skip or stop any part. [[Privacy and sharing|No response is collected]]. Do not enter names, contact details, or relationship histories here. When signed in, visits to this note may be saved to your account, including visit counts and timestamps, and accessible to authorised reviewers or administrators. These records do not show whether you did the activity.
 
-1. **Notice existing support.** Consider whether anyone or any group already helps with everyday difficulties: perhaps a friend, community group, or someone involved in a shared activity. Look at behaviour rather than a job title or how much someone says they care. Safer people listen without judging, respect boundaries, and do not demand uncomfortable or harmful secrets. Trust can be exploited; knowing someone does not automatically make them safe. It is okay if nobody comes to mind.
+1. **Notice existing support.** Consider whether anyone or any group already helps with everyday difficulties: perhaps a friend, community group, or someone involved in a shared activity. Look at behaviour rather than a job title or how much someone says they care. Safer people listen without judging, respect [[Boundaries|boundaries]], and do not demand uncomfortable or harmful secrets. Trust can be exploited; knowing someone does not automatically make them safe. It is okay if nobody comes to mind.
 
 2. **Consider an approach when overwhelmed.** You can ask for support before things feel overwhelming; you do not have to wait for a crisis. Who could help the real or imagined person find appropriate adult or professional support? A friend can listen or offer company while seeking help, but is not responsible for someone else's safety or acting as a therapist. One possible opening is: “I’m having a hard time. Can you help me find support?” You do not have to explain feelings or experiences in detail. You can ask a professional or helpline what stays private, what may need to be shared, with whom, and why.
 

@@ -2,7 +2,7 @@
 
 A static reader for the Markdown in `vault/`. Edit notes in Obsidian; Markdown is the source of truth.
 
-The **Course** presentation (`?course=guide`) brings the same Markdown notes together as a continuous book with chapters and sections. **Explore** keeps the nonlinear reading path: open a subject and follow its links. The order is suggested, not a set of prerequisites.
+The **Course** presentation (`?course=guide`) brings the same Markdown notes together as a continuous book with chapters and sections. **Explore** keeps the nonlinear reading path: open a subject and follow its links. The order is suggested, not a set of prerequisites. Links to sections in the course stay in the book; links to other notes carry an **Explore** label. **↗** identifies an external website (normally opened in a new tab), with accessible destination text. After exploring a connected concept, the Course header returns to the remembered reading position.
 
 In Explore, notes open one page at a time by default: wikilinks are ordinary links, and browser Back is the reading path. **Settings → Reading** offers stacked tabs as an advanced mode, where earlier notes stay open to the left. Search, backlinks, hover previews, and full-page User / Settings / Admin are available in both modes.
 
@@ -67,7 +67,7 @@ Open http://127.0.0.1:4182/. Rebuild after editing notes. The home page is `vaul
 
 ## Editing course content
 
-Edit `vault/Course.md` to change the course, not JavaScript. Its H1 is the book title, paragraphs before the first H2 are the optional Markdown introduction, H2 headings are chapters, and flat bullets such as `- [[Orientation]]` select whole notes in order. `- [[Intillectual|Learning through questions]]` overrides the note's metadata title only in the course outline. Keep every teaching note exactly once, excluding Base Note and Course itself; the Course note remains readable in Explore.
+Edit `vault/Course.md` to change the course, not JavaScript. Its H1 is the book title, paragraphs before the first H2 are the optional Markdown introduction, H2 headings are chapters, and flat bullets such as `- [[Orientation]]` select whole notes in order. `- [[Intillectual|Learning through questions]]` overrides the note's metadata title only in the course outline. Keep every main lesson exactly once, excluding Base Note and Course itself; the Course note remains readable in Explore. Short reference notes use `kind: concept` frontmatter and can remain Explore-only, without extending the course.
 
 The build derives `bootstrap.curriculum = { title, introduction?, introductionHtml?, chapters: [{ id, title, notes: [{ id, title }] }] }` from public, resolved vault notes. Chapter IDs use `github-slugger`; note IDs retain their original file identities, so course ordering and labels do not change saved activity records. Missing/private references and duplicate resolved IDs are omitted with warnings; malformed outline structure fails the build. Vaults without a public Course get `curriculum: null`. The introduction is rendered safely from the outline's Markdown using an isolated renderer cache; the complete Course note is still published separately. The manifest contains no lesson copies: both reading paths use the same rendered note HTML.
 
