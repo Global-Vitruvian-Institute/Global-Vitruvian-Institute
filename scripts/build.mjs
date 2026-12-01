@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { loadFrontmatterParser, loadVault } from '../reader/src/vault.js';
 import { createRenderer } from '../reader/src/render.js';
 import { buildCurriculum } from '../reader/src/curriculum.js';
+import { loadActivities } from '../reader/src/activities.js';
 
 const root = resolve(process.env.VAULT_ROOT ?? 'vault');
 const out = resolve(process.env.OUT_DIR ?? 'dist');
@@ -13,6 +14,19 @@ if (!vault.notes.has('Base Note')) throw new Error('The public home note vault/B
 const curriculum = buildCurriculum(vault);
 for (const warning of vault.warnings) console.warn(warning);
 const render = createRenderer(vault);
+// Activity definitions are a separate public catalog, validated and rendered
+// before the output directory is replaced. A custom VAULT_ROOT (a test fixture)
+// must not inherit the repository's production definitions: without an explicit
+// ACTIVITIES_ROOT the catalog is empty unless the default vault is used.
+const activitiesRoot = process.env.ACTIVITIES_ROOT
+  ? resolve(process.env.ACTIVITIES_ROOT)
+  : process.env.VAULT_ROOT ? null : resolve('activities');
+const activityRender = createRenderer(vault);
+const activities = await loadActivities(activitiesRoot, vault, {
+  // A dedicated renderer keeps a definition that shares an id with a vault note
+  // from reading or poisoning that note's cached HTML.
+  renderer: (note) => publishedHtml(note, activityRender),
+});
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
 await cp('reader/public', out, { recursive: true });
@@ -81,6 +95,7 @@ await writeFile(resolve(out, 'notes.json'), JSON.stringify({
   bootstrap: {
     app: { title }, vault: { name: title, notes: vault.notes.size, warnings: vault.warnings },
     curriculum,
+    activities,
     defaultNoteId: 'Base Note', aboutNoteId: 'Orientation',
     features: { search: true, random: true, preview: true },
   }, notes,
@@ -94,4 +109,4 @@ shell = shell.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`)
   .replace('src="/app.js"', 'src="./app.js"');
 await writeFile(resolve(out, 'index.html'), shell);
 await writeFile(resolve(out, '.nojekyll'), '');
-console.log(`Built ${vault.notes.size} notes into dist/`);
+console.log(`Built ${vault.notes.size} notes and ${activities.length} activities into dist/`);

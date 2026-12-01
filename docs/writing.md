@@ -56,6 +56,15 @@ Only public resolved notes enter the manifest. Missing/private references, refer
 
 Keep every main lesson in the vault outline exactly once, including standalone activities and the Activities reference, but not Base Note or Course itself. Add a new main lesson through its wikilink in the outline. Short references marked `kind: concept` can stay outside the course as Explore-only notes; they do not need a chapter or lesson entry. A reference to an activity elsewhere in the prose is still just a link, not a second course section or response form. Course and Explore use the same rendered note HTML; no lesson text is copied into the manifest.
 
+## Standalone activity definitions
+
+There are three Markdown forms, and they do different jobs. `vault/Course.md` is the curated course outline. Ordinary vault notes are interconnected teaching notes for Explore. Files under `activities/` are standalone activity definitions: public previews of one activity, outside the vault, that the build normalizes into `bootstrap.activities`.
+
+- A definition is a closed YAML header plus a rich Markdown preview. The build validates the header and renders the body through the same safe renderer as a note, so raw frontmatter is never published. A definition never edits, replaces or shadows a vault note; the same curriculum notes still serve Course and Explore.
+- Keep definition IDs stable, because saved work and URLs depend on them. The opening prompt is defined by the stable ID `Orientation#what-brought-you-here`: the definition refers to it and does not copy the question or the response field, so the prompt has one home in [[Orientation]].
+- Link the curriculum notes a definition belongs to with ordinary wikilinks; the build resolves them against the vault and refuses an unavailable note or heading. Link to an activity view with a plain relative URL, `./?view=activities&activity=<id>`, and never invent a second ID for the same activity.
+- Every preview states its purpose, objectives, what to expect, materials, instructions and completion, and keeps the *AI-written draft.* attribution. Do not promise health or other outcomes, do not invent ages or qualifications, and mark example organized experiences clearly as templates rather than scheduled or funded events.
+
 ## Link destinations
 
 - Ordinary wikilinks connect notes. In the course, a link to a listed lesson stays in the book; a link to a concept or another unlisted note carries a small **Explore** label and leaves the course. The Course header returns to the reader's remembered place after a side trip. A `[[Course|course outline]]` link opens the outline as an Explore note, not a different destination hidden behind the same href.

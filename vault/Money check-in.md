@@ -12,6 +12,8 @@ Compare the [[Evidence|list]] with what you expected. Was there anything you had
 
 If you save a response, describe what you noticed rather than [[Privacy and sharing|sharing account numbers or other financial details]].
 
+A standalone definition with its purpose, materials and completion is published separately: [Money check-in activity](./?view=activities&activity=Money%20check-in).
+
 Related: [[financial wellness]], [[Activities]].
 
 *AI-written draft.*

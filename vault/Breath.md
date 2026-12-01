@@ -14,6 +14,8 @@ Afterwards, think about [[Observation and interpretation|what you noticed]]. Did
 
 This is an introductory attention exercise, not a full account of vipassana or other meditation practices.
 
+A standalone definition with its purpose, materials and completion is published separately: [Breath activity](./?view=activities&activity=Breath).
+
 Related: [[Physical wellness]], [[Mental Health]], [[Activities]].
 
 *AI-written draft.*

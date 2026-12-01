@@ -10,6 +10,8 @@ If walking is comfortable for you, take about ten minutes at an easy pace. Other
 
 Notice how you feel before and afterwards. Did anything change, or did it feel much the same? Either [[Observation and interpretation|observation]] gives you something to write about. One occasion is not enough [[Evidence|evidence]] to say what always happens.
 
+A standalone definition with its purpose, materials and completion is published separately: [Movement activity](./?view=activities&activity=Movement).
+
 Related: [[Physical wellness]], [[Activities]].
 
 *AI-written draft.*
