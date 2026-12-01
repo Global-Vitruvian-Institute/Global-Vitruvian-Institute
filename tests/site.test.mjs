@@ -57,6 +57,17 @@ test('shareable stack URLs work on GitHub Pages project paths', async () => {
   assert.match(route, /params\.append\(STACK_PARAM, id\)/);
 });
 
+test('authored activity routes remain live links rather than missing vault notes', async () => {
+  const vault = await loadVault('vault');
+  const render = createRenderer(vault);
+  for (const id of ['Activities', 'Breath', 'Movement', 'Money check-in']) {
+    const html = render(vault.notes.get(id));
+    assert.match(html, /href="\.\/\?view=activities&amp;activity=/, id);
+    assert.doesNotMatch(html, /data-missing="\.\/\?view=activities/, id);
+    assert.doesNotMatch(html, /data-note-id="\.\/\?view=/, id);
+  }
+});
+
 /* ---------------------------------------------- renderer: inline activity --- */
 
 /** The renderer only needs note lookup; a callout test needs no real vault. */
@@ -419,8 +430,8 @@ test('account views are a separate page region, not panes in the stack', async (
   assert.match(app, /els\.account\.hidden = !account;/);
   // The catalog and the organizer workspace are whole pages of their own, and
   // the Course/Explore row belongs to the reader alone.
-  assert.match(html, /<main class="page" id="activities" hidden aria-label="Activities">/);
-  assert.match(html, /<main class="page" id="organize" hidden aria-label="Organize">/);
+  assert.match(html, /<main class="page" id="activities-region" hidden aria-label="Activities">/);
+  assert.match(html, /<main class="page" id="organize-region" hidden aria-label="Organize">/);
   assert.match(app, /els\.activities\.hidden = view !== VIEW_ACTIVITIES;/);
   assert.match(app, /els\.organize\.hidden = view !== VIEW_ORGANIZE;/);
   assert.match(app, /if \(els\.readingPaths\) els\.readingPaths\.hidden = !reader;/);

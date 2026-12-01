@@ -135,7 +135,8 @@ export function parseViewRoute(search = '', hash = '') {
   // A log destination is separate from the reader's heading fragment, so
   // opening the log never overwrites the place the reader will return to.
   const rawSection = params.get('section');
-  const section = view === VIEW_ACCOUNT && rawSection === 'activity-history' ? rawSection : null;
+  const section = (view === VIEW_ACCOUNT && rawSection === 'activity-history')
+    || (view === VIEW_ACTIVITIES && rawSection === 'my-activities') ? rawSection : null;
   const rawCourse = params.get(COURSE_PARAM);
   const course = rawCourse === 'guide';
 
@@ -169,7 +170,8 @@ export function buildRouteQuery({
   for (const id of rest) params.append(STACK_PARAM, id);
   if (course) params.set(COURSE_PARAM, 'guide');
   if (isPageView(view)) params.set(VIEW_PARAM, view);
-  if (view === VIEW_ACCOUNT && section === 'activity-history') params.set('section', section);
+  if ((view === VIEW_ACCOUNT && section === 'activity-history')
+    || (view === VIEW_ACTIVITIES && section === 'my-activities')) params.set('section', section);
   if (view === VIEW_ACTIVITIES && cleanParam(activity)) params.set(ACTIVITY_PARAM, cleanParam(activity));
   if ((view === VIEW_ACTIVITIES || view === VIEW_ORGANIZE) && cleanParam(instance)) {
     params.set(INSTANCE_PARAM, cleanParam(instance));

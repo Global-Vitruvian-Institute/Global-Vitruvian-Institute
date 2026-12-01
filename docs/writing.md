@@ -27,6 +27,14 @@ Keep the amount of text small, but use natural, complete sentences. A request fo
 - Do not invent effort scores, activity classifications, health promises, diagnoses, or statistics. An observation does not have to show improvement.
 - Emotionally sensitive activities need published expert guidance before drafting and qualified youth mental-health/safeguarding review before facilitated classroom use. See [support-activity.md](support-activity.md) for sources, privacy choices, and outstanding review requirements for Finding support. Do not turn that private exercise into a response form or collect students' support networks.
 
+## Minimal curriculum proposal
+
+Use one Markdown file per lesson or concept, with a title and ordinary links.
+Course orders references to those files rather than duplicating their prose.
+`kind: concept` and `parents` are optional navigation hints, not prerequisites or
+an exhaustive classification system. This is the current minimal working
+proposal; the long-term value of keeping both presentations is still open.
+
 ## Editing the course outline
 
 `vault/Course.md` is the human-editable source of the course manifest and is also an ordinary readable note in Explore. Its structure is:
@@ -64,6 +72,38 @@ There are three Markdown forms, and they do different jobs. `vault/Course.md` is
 - Keep definition IDs stable, because saved work and URLs depend on them. The opening prompt is defined by the stable ID `Orientation#what-brought-you-here`: the definition refers to it and does not copy the question or the response field, so the prompt has one home in [[Orientation]].
 - Link the curriculum notes a definition belongs to with ordinary wikilinks; the build resolves them against the vault and refuses an unavailable note or heading. Link to an activity view with a plain relative URL, `./?view=activities&activity=<id>`, and never invent a second ID for the same activity.
 - Every preview states its purpose, objectives, what to expect, materials, instructions and completion, and keeps the *AI-written draft.* attribution. Do not promise health or other outcomes, do not invent ages or qualifications, and mark example organized experiences clearly as templates rather than scheduled or funded events.
+
+### Activity metadata and behavior
+
+Use [Breath.md](../activities/Breath.md) as a complete authoring example. The
+closed header is explicit so omitted requirements or access fields cannot be
+mistaken for a policy decision. These are independent fields, not rigid types:
+
+| Group | Fields |
+| --- | --- |
+| Identity / connections | `id`, `title`, `summary`, `curriculumIds` |
+| Discovery | `subjectId` (nullable), `formatId`, `participation`, `setting`, `facilitation`, `support` |
+| Descriptive readiness | `suitability`, `qualificationIds` (empty until a registry is defined) |
+| Organization / availability | `coordination`, `access`, `lifecycle`, `availability`, `duration` |
+| Doing / completing | `materials`, `completionMethods`, `requirements`, `restrictions` |
+
+`requirements` entries have `kind: recommendation | warning | requirement`,
+plain `text`, and preferably a stable `key`. Only a `requirement` needs an
+acknowledgement; advice and warnings are never silently promoted into gates.
+`restrictions.start` is `public`, `account`, or `organizer`. Keep `access: public`
+as the norm. Restricted-admission policy is not defined and fails closed;
+qualification references currently describe rather than enforce eligibility.
+
+Completion methods are `self-report`, `evidence` (a file or http(s) artifact
+link), and `organizer`. The latter two await verification. Mark hypothetical
+workshops/trips `availability: example`; an example remains fully readable but
+cannot be started or organized as a real offer. Do not invent age limits,
+qualification pathways, institutional approvals, funding, or event dates.
+
+Run `npm test` and `npm run build`. The build also generates
+`dist/learning-catalog.sql`, the owner-applied server projection of this exact
+catalog. Publish that projection with catalog releases—never maintain a second
+handwritten list of definitions in JavaScript or SQL.
 
 ## Link destinations
 

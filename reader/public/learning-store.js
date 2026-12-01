@@ -27,6 +27,9 @@ import {
   deriveCredentials,
   normalizeArtifactUrl,
   normalizeProfileInput,
+  isInstanceState,
+  isParticipationStatus,
+  requiredAcknowledgements,
   requireLearning,
 } from './learning-model.js';
 
@@ -39,10 +42,6 @@ export const GUEST_LEARNING_DISCLOSURE =
   + 'It stays separate from every account until you sign in and import it.';
 
 const GUEST_VERSION = 1;
-const STORE_NAMES = Object.freeze([
-  'learningProfiles', 'learningInstances', 'learningParticipants', 'learningParticipations',
-]);
-
 function encode(value) {
   return encodeURIComponent(String(value));
 }
@@ -92,6 +91,7 @@ function instanceFromRow(row) {
     notes: row.notes ?? '',
     createdAt: row.createdAt ?? row.created_at ?? null,
     updatedAt: row.updatedAt ?? row.updated_at ?? null,
+    acknowledgedRequirements: row.acknowledgedRequirements ?? row.acknowledged_requirements ?? [],
   };
 }
 
@@ -107,6 +107,7 @@ function participationFromRow(row) {
     artifactUrl: row.artifactUrl ?? row.artifact_url ?? null,
     submissionId: row.submissionId ?? row.submission_id ?? null,
     feedback: row.feedback ?? null,
+    verifiedBy: row.verifiedBy ?? row.verified_by ?? null,
     createdAt: row.createdAt ?? row.created_at ?? null,
     updatedAt: row.updatedAt ?? row.updated_at ?? null,
   };
@@ -157,6 +158,32 @@ export function createLearningStore({
     const definition = index.get(id);
     requireLearning(definition, 'That activity does not exist.', 'NOT_FOUND');
     return definition;
+  }
+
+  function validateInstance(record) {
+    definitionFor(record.definitionId);
+    requireLearning(typeof record.id === 'string' && typeof record.ownerId === 'string'
+      && typeof record.title === 'string' && typeof record.notes === 'string' && isInstanceState(record.state)
+      && (!record.organizerId || record.organizerId === record.ownerId), 'Invalid persisted instance.');
+    return record;
+  }
+
+  function validateParticipation(record) {
+    const definition = definitionFor(record.definitionId);
+    requireLearning(typeof record.id === 'string' && typeof record.instanceId === 'string' && typeof record.accountId === 'string'
+      && definition.completionMethods.includes(record.method) && isParticipationStatus(record.status)
+      && (record.status !== 'completed' || record.method === 'self-report')
+      && (!['verified', 'changes_requested'].includes(record.status) || (record.verifiedBy && record.verifiedBy !== record.accountId)), 'Invalid persisted participation.');
+    normalizeArtifactUrl(record.artifactUrl);
+    requireLearning(record.method !== 'evidence' || record.artifactUrl || record.submissionId, 'Persisted evidence is missing.');
+    return record;
+  }
+
+  async function validateLocalParticipation(row) {
+    const record = validateParticipation(participationFromRow(row));
+    const instance = await getInstanceUnscoped(record.instanceId);
+    requireLearning(instance && instance.definitionId === record.definitionId && instance.participantIds.includes(record.accountId), 'Persisted participation has no matching membership/activity.');
+    return record;
   }
 
   /** Account-scoped work needs a real account store; guest work does not. */
@@ -272,16 +299,16 @@ export function createLearningStore({
 
   async function getInstanceUnscoped(id) {
     const guest = readGuestBlob().instances[id];
-    if (guest) return { ...guest, participantIds: guestParticipantIds(id) };
+    if (guest && guest.ownerId === readGuestBlob().guestId) return validateInstance({ ...guest, participantIds: guestParticipantIds(id) });
     if (remote) {
       const payload = await callRpc('learning_get_instance', { p_instance_id: id });
       const row = single(payload);
-      return row?.id ? instanceFromRow(row) : null;
+      return row?.id ? validateInstance(instanceFromRow(row)) : null;
     }
     if (!local) return null;
     const row = await local.readOne('learningInstances', id);
     if (!row) return null;
-    const instance = instanceFromRow(row);
+    const instance = validateInstance(instanceFromRow(row));
     instance.participantIds = await participantIdsFor(id);
     return instance;
   }
@@ -295,16 +322,6 @@ export function createLearningStore({
     }
     await local.write('learningParticipations', record);
     return record;
-  }
-
-  async function removeParticipation(scope, id) {
-    if (scope.guest) {
-      const blob = readGuestBlob();
-      delete blob.participations[id];
-      writeGuestBlob(blob);
-      return;
-    }
-    await local.remove('learningParticipations', id);
   }
 
   async function addParticipant(scope, instanceId) {
@@ -332,7 +349,8 @@ export function createLearningStore({
     if (remote) {
       const rows = await callSelect('learning_profiles', `select=*&account_id=eq.${encode(accountId)}`);
       const row = single(rows);
-      return row ? profileFromRow(row) : defaultLearningProfile(accountId);
+      const qualifications = await callSelect('learning_qualifications', `select=qualification_id&account_id=eq.${encode(accountId)}`);
+      return { ...(row ? profileFromRow(row) : defaultLearningProfile(accountId)), qualifications: (qualifications ?? []).map(q => q.qualification_id) };
     }
     if (!local) return defaultLearningProfile(accountId);
     const row = await local.readOne('learningProfiles', accountId);
@@ -345,7 +363,7 @@ export function createLearningStore({
       const blob = readGuestBlob();
       const current = { ...defaultLearningProfile(guestId), ...(blob.profiles[guestId] ?? {}) };
       const next = normalizeProfileInput(input, current);
-      requireLearning(next.accountType === 'learner', 'Sign in to organize or facilitate.', 'FORBIDDEN');
+      requireLearning(next.accountType === 'learner' && next.roles.length === 0, 'Sign in to organize or facilitate.', 'FORBIDDEN');
       blob.profiles[guestId] = next;
       writeGuestBlob(blob);
       return next;
@@ -360,7 +378,8 @@ export function createLearningStore({
         p_roles: next.roles,
       });
       const row = single(payload);
-      return row ? profileFromRow(row) : next;
+      requireLearning(row?.account_id || row?.accountId, 'The profile was not saved.', 'STORAGE_ERROR');
+      return { ...profileFromRow(row), qualifications: next.qualifications };
     }
     const record = { ...next, updatedAt: nowIso() };
     await local.write('learningProfiles', record);
@@ -370,21 +389,22 @@ export function createLearningStore({
   /* ----------------------------------------------------------- instances --- */
 
   async function listInstances({ accountId = null, organizing = false } = {}) {
+    if (!accountId && !readGuestBlob().guestId) return [];
     const scope = scopeFor(accountId);
     if (scope.guest) {
       const blob = readGuestBlob();
       return Object.values(blob.instances)
         .filter((instance) => instance.ownerId === scope.id)
-        .map((instance) => ({ ...instance, participantIds: guestParticipantIds(instance.id) }));
+        .map((instance) => validateInstance({ ...instance, participantIds: guestParticipantIds(instance.id) }));
     }
     requireAccountPersistence();
     if (remote) {
       const payload = await callRpc('learning_list_instances', { p_organizing: Boolean(organizing) });
-      return (payload ?? []).map(instanceFromRow);
+      return (payload ?? []).map(row => validateInstance(instanceFromRow(row)));
     }
     const rows = await local.readAll('learningInstances');
     const instances = await Promise.all(rows.map(async (row) => {
-      const instance = instanceFromRow(row);
+      const instance = validateInstance(instanceFromRow(row));
       instance.participantIds = await participantIdsFor(instance.id);
       return instance;
     }));
@@ -393,15 +413,20 @@ export function createLearningStore({
       return instance.ownerId === scope.id
         || instance.organizerId === scope.id
         || instance.participantIds.includes(scope.id);
-    });
+    }).map(instance => instance.ownerId === scope.id || instance.organizerId === scope.id ? instance
+      : { ...instance, participantIds: instance.participantIds.filter(id => id === scope.id) });
   }
 
   async function getInstance(id, { accountId = null } = {}) {
+    if (!accountId && !readGuestBlob().guestId) return null;
     const scope = scopeFor(accountId);
     if (!scope.guest) requireAccountPersistence();
     const instance = await getInstanceUnscoped(id);
     if (!instance) return null;
     if (scope.guest) return instance.ownerId === scope.id ? instance : null;
+    if (instance.ownerId !== scope.id && instance.organizerId !== scope.id && !(await isStaff(scope.id))) {
+      instance.participantIds = instance.participantIds.filter(id => id === scope.id);
+    }
     if (instance.ownerId === scope.id || instance.organizerId === scope.id || instance.participantIds.includes(scope.id)) {
       return instance;
     }
@@ -432,6 +457,8 @@ export function createLearningStore({
       acknowledgedRequirements,
     });
     requireLearning(state === 'planned' || state === 'active', 'A new instance is planned or active.', 'VALIDATION');
+    requireLearning((title === undefined || typeof title === 'string') && typeof notes === 'string', 'Title and notes must be text.');
+    requireLearning(plannedAt === null || (typeof plannedAt === 'string' && Number.isFinite(Date.parse(plannedAt))), 'Invalid planned date.');
 
     const timestamp = nowIso();
     const instance = {
@@ -441,6 +468,7 @@ export function createLearningStore({
       state,
       ownerId: scope.id,
       organizerId: organizerId ?? null,
+      acknowledgedRequirements: [...acknowledgedRequirements],
       plannedAt,
       notes,
       createdAt: timestamp,
@@ -467,6 +495,7 @@ export function createLearningStore({
         p_planned_at: plannedAt,
         p_notes: notes,
         p_organizer: instance.organizerId,
+        p_acknowledged_requirements: acknowledgedRequirements,
       });
       const row = single(payload);
       requireLearning(row?.id, 'The instance was not saved.', 'STORAGE_ERROR');
@@ -485,8 +514,8 @@ export function createLearningStore({
     const instance = await getInstanceUnscoped(id);
     requireLearning(instance, 'That instance no longer exists.', 'NOT_FOUND');
     requireLearning(
-      instance.ownerId === scope.id || instance.organizerId === scope.id,
-      'Only the owner or organizer may change this instance.',
+      (instance.organizerId ?? instance.ownerId) === scope.id,
+      'Only the session organizer (or independent owner) may change this instance.',
       'FORBIDDEN',
     );
     if (patch.definitionId !== undefined) {
@@ -494,6 +523,9 @@ export function createLearningStore({
     }
     if (patch.state !== undefined) assertStateTransition(instance.state, patch.state);
 
+    requireLearning(!Object.keys(patch).some(key => !['title', 'state', 'plannedAt', 'notes', 'definitionId'].includes(key)), 'Unknown instance patch field.');
+    for (const key of ['title', 'notes']) requireLearning(patch[key] === undefined || typeof patch[key] === 'string', `${key} must be text.`);
+    requireLearning(patch.plannedAt === undefined || patch.plannedAt === null || (typeof patch.plannedAt === 'string' && Number.isFinite(Date.parse(patch.plannedAt))), 'Invalid planned date.');
     const changes = pick(patch, ['title', 'state', 'plannedAt', 'notes']);
     const next = { ...instance, ...changes, updatedAt: nowIso() };
 
@@ -511,27 +543,32 @@ export function createLearningStore({
       if (changes.notes !== undefined) p_patch.notes = changes.notes;
       const payload = await callRpc('learning_update_instance', { p_instance_id: id, p_patch });
       const row = single(payload);
-      return row?.id ? instanceFromRow(row) : next;
+      requireLearning(row?.id, 'The instance update was not saved.', 'STORAGE_ERROR');
+      return instanceFromRow(row);
     }
     await local.write('learningInstances', instanceToRecord(next));
     return next;
   }
 
-  async function joinInstance(id, { accountId = null } = {}) {
+  async function joinInstance(id, { accountId = null, acknowledgedRequirements = [] } = {}) {
     requireLearning(accountId, 'Sign in to join an activity.', 'FORBIDDEN');
     requireAccountPersistence();
+    if (remote) {
+      const row = single(await callRpc('learning_join_instance', { p_instance_id: id, p_acknowledged_requirements: acknowledgedRequirements }));
+      requireLearning(row?.id, 'Joining failed.', 'STORAGE_ERROR');
+      return instanceFromRow(row);
+    }
     const instance = await getInstanceUnscoped(id);
-    requireLearning(instance, 'That instance no longer exists.', 'NOT_FOUND');
+    requireLearning(instance && await getJoinPreview(id, { accountId }), 'That invitation is unavailable.', 'NOT_FOUND');
+    requireLearning(Array.isArray(acknowledgedRequirements), 'Acknowledgements must be a list.');
+    for (const key of requiredAcknowledgements(definitionFor(instance.definitionId))) {
+      requireLearning(acknowledgedRequirements.includes(key), `Acknowledge before joining: ${key}`, 'ACKNOWLEDGEMENT_REQUIRED');
+    }
     requireLearning(
       instance.state === 'planned' || instance.state === 'active',
       'This instance is closed to new participants.',
       'INVALID_TRANSITION',
     );
-    if (remote) {
-      const payload = await callRpc('learning_join_instance', { p_instance_id: id });
-      const row = single(payload);
-      return row?.id ? instanceFromRow(row) : instance;
-    }
     await addParticipant({ guest: false, id: accountId }, id);
     return { ...instance, participantIds: [...new Set([...instance.participantIds, accountId])] };
   }
@@ -539,17 +576,21 @@ export function createLearningStore({
   /* ------------------------------------------------------- participations --- */
 
   async function listParticipations({ accountId = null, instanceId = null } = {}) {
+    if (!accountId && !readGuestBlob().guestId) return [];
     const scope = scopeFor(accountId);
     if (scope.guest) {
       const blob = readGuestBlob();
-      return Object.values(blob.participations).filter((record) => (
-        record.accountId === scope.id && (!instanceId || record.instanceId === instanceId)
-      ));
+      return Object.values(blob.participations).filter(record => record.accountId === scope.id
+        && blob.instances[record.instanceId]?.ownerId === scope.id && (!instanceId || record.instanceId === instanceId))
+        .map(record => {
+          requireLearning(record.definitionId === blob.instances[record.instanceId].definitionId, 'Invalid guest participation activity.');
+          return validateParticipation({ ...record, status: completionStatusFor(record.method), verifiedBy: null, feedback: null, submissionId: null });
+        });
     }
     requireAccountPersistence();
     if (remote) {
       const payload = await callRpc('learning_list_participations', { p_instance_id: instanceId ?? null });
-      return (payload ?? []).map(participationFromRow);
+      return (payload ?? []).map(row => validateParticipation(participationFromRow(row)));
     }
     if (instanceId) {
       const instance = await getInstanceUnscoped(instanceId);
@@ -560,20 +601,72 @@ export function createLearningStore({
         || await isStaff(scope.id);
       if (!allowed) return [];
       const rows = await local.readAll('learningParticipations', { index: 'instanceId', query: instanceId });
-      return rows.map(participationFromRow);
+      const staff = await isStaff(scope.id);
+      return Promise.all(rows.filter(row => row.accountId === scope.id || instance.organizerId === scope.id || staff)
+        .map(validateLocalParticipation));
     }
     const rows = await local.readAll('learningParticipations', { index: 'accountId', query: scope.id });
-    return rows.map(participationFromRow);
+    return Promise.all(rows.map(validateLocalParticipation));
   }
 
+  // A local demo accepts explicit account ids (not an authentication boundary).
+  // Remote RPCs always authorize auth.uid(), never these caller-supplied ids.
+  async function getJoinPreview(id, { accountId = null } = {}) {
+    requireLearning(accountId, 'Sign in to view an invitation.', 'FORBIDDEN');
+    requireAccountPersistence();
+    if (remote) return single(await callRpc('learning_get_join_preview', { p_instance_id: id })) ?? null;
+    const instance = await getInstanceUnscoped(id);
+    const definition = instance && index.get(instance.definitionId);
+    if (!definition || definition.availability !== 'available' || definition.access !== 'public'
+      || !['planned', 'active'].includes(instance.state) || !instance.organizerId) return null;
+    return { id: instance.id, definitionId: instance.definitionId, title: instance.title, state: instance.state, plannedAt: instance.plannedAt };
+  }
+
+  /** Explicit, on-demand evidence read. Remote authorization uses auth.uid(). */
+  async function listEvidenceForParticipation(participationId, { accountId = null } = {}) {
+    requireLearning(accountId, 'Sign in to view evidence.', 'FORBIDDEN');
+    requireAccountPersistence();
+    let submissionId;
+    if (remote) {
+      const reference = single(await callRpc('learning_get_evidence_reference', { p_participation_id: participationId }));
+      requireLearning(reference, 'Evidence access forbidden.', 'FORBIDDEN');
+      submissionId = reference.submission_id;
+    } else {
+      const row = await local.readOne('learningParticipations', participationId);
+      requireLearning(row, 'Evidence access forbidden.', 'FORBIDDEN');
+      const record = await validateLocalParticipation(row);
+      const instance = await getInstanceUnscoped(record.instanceId);
+      requireLearning(record.accountId === accountId || instance.organizerId === accountId || await isStaff(accountId),
+        'Evidence access forbidden.', 'FORBIDDEN');
+      submissionId = record.submissionId;
+      if (submissionId) {
+        const submission = await store?.getSubmission?.(submissionId);
+        requireLearning(submission && (submission.ownerId ?? submission.owner ?? submission.accountId) === record.accountId
+          && (submission.noteId ?? submission.note_id) === record.definitionId, 'Invalid linked submission.', 'FORBIDDEN');
+      }
+    }
+    if (!submissionId) return [];
+    requireLearning(typeof store?.listEvidence === 'function', 'Evidence cannot be read here.', 'UNAVAILABLE');
+    return store.listEvidence(submissionId);
+  }
+
+  const completionLocks = new Map();
   async function completeInstance(id, params = {}) {
+    const key = `${id}:${params.accountId ?? 'guest'}`;
+    const previous = completionLocks.get(key) ?? Promise.resolve();
+    const task = previous.catch(() => {}).then(() => completeUnlocked(id, params));
+    completionLocks.set(key, task);
+    try { return await task; } finally { if (completionLocks.get(key) === task) completionLocks.delete(key); }
+  }
+
+  async function completeUnlocked(id, params = {}) {
     const scope = scopeFor(params.accountId);
     if (!scope.guest) requireAccountPersistence();
     const instance = await getInstanceUnscoped(id);
     requireLearning(instance, 'That instance no longer exists.', 'NOT_FOUND');
     requireLearning(
-      instance.state === 'planned' || instance.state === 'active',
-      'This instance is no longer open.',
+      instance.state !== 'cancelled',
+      'This instance was cancelled.',
       'INVALID_TRANSITION',
     );
     const definition = definitionFor(instance.definitionId);
@@ -583,16 +676,18 @@ export function createLearningStore({
       'That completion method is not offered for this activity.',
       'VALIDATION',
     );
-    if (scope.guest) {
-      requireLearning(method !== 'evidence', 'Sign in to submit evidence; guest records cannot upload files.', 'FORBIDDEN');
-    }
+    requireLearning(instance.participantIds.includes(scope.id), 'Join this instance before completing it.', 'FORBIDDEN');
+    const artifactUrl = normalizeArtifactUrl(params.artifactUrl);
+    if (scope.guest) requireLearning(!params.submissionId && !(params.evidence?.length), 'Sign in to upload files or link submissions.', 'FORBIDDEN');
+    const existing = (await listParticipations({ accountId: params.accountId, instanceId: id })).find(r => r.accountId === scope.id);
+    requireLearning(!existing || existing.status === 'changes_requested', 'This participant already has a completion.', 'ALREADY_COMPLETED');
 
     // A guest's completion never touches the account backend, even when this
     // deployment has one: it belongs to the browser-local guest record and is
     // imported explicitly on sign-in.
     if (remote && !scope.guest) {
       let submissionId = params.submissionId ?? null;
-      if (method === 'evidence' && !submissionId) {
+      if (method === 'evidence' && (params.evidence?.length || (!submissionId && !artifactUrl))) {
         requireLearning(Array.isArray(params.evidence) && params.evidence.length > 0, 'Attach evidence or link an existing submission.', 'VALIDATION');
         requireLearning(typeof store?.createSubmission === 'function', 'Evidence cannot be uploaded here.', 'UNAVAILABLE');
         const result = await store.createSubmission({
@@ -617,11 +712,9 @@ export function createLearningStore({
       return participationFromRow(row);
     }
 
-    if (!instance.participantIds.includes(scope.id)) await addParticipant(scope, id);
-
     const timestamp = nowIso();
     const record = {
-      id: createId('learning-participation'),
+      id: existing?.id ?? `learning-participation:${id}:${scope.id}`,
       instanceId: id,
       definitionId: instance.definitionId,
       accountId: scope.id,
@@ -630,36 +723,33 @@ export function createLearningStore({
       reflection: String(params.reflection ?? '').trim(),
       artifactUrl: normalizeArtifactUrl(params.artifactUrl),
       submissionId: null,
-      createdAt: timestamp,
+      createdAt: existing?.createdAt ?? timestamp,
       updatedAt: timestamp,
+      feedback: null,
+      verifiedBy: null,
     };
 
     if (method === 'evidence') {
       let submissionId = params.submissionId ?? null;
-      if (!submissionId) {
+      if (params.evidence?.length || (!submissionId && !artifactUrl)) {
         requireLearning(Array.isArray(params.evidence) && params.evidence.length > 0, 'Attach evidence or link an existing submission.', 'VALIDATION');
         requireLearning(typeof store?.createSubmission === 'function', 'Evidence cannot be uploaded here.', 'UNAVAILABLE');
-        // Write the pending record first, then the submission, then link it.
-        // If the upload fails the record is removed, so a half-written
-        // participation never survives.
-        await persistParticipation(scope, record);
-        try {
-          const result = await store.createSubmission({
-            accountId: scope.id,
-            noteId: instance.definitionId,
-            noteTitle: instance.title,
-            reflection: record.reflection,
-            evidence: params.evidence,
-          });
-          submissionId = result?.submission?.id ?? result?.id ?? null;
-          requireLearning(Boolean(submissionId), 'The evidence submission was not saved.', 'STORAGE_ERROR');
-          record.submissionId = submissionId;
-          await persistParticipation(scope, record);
-        } catch (error) {
-          await removeParticipation(scope, record.id).catch(() => {});
-          throw error;
-        }
-        return record;
+        // Upload before replacing the participation, so a failed resubmission
+        // preserves the existing changes-requested record.
+        const result = await store.createSubmission({
+          accountId: scope.id,
+          noteId: instance.definitionId,
+          noteTitle: instance.title,
+          reflection: record.reflection,
+          evidence: params.evidence,
+        });
+        submissionId = result?.submission?.id ?? result?.id ?? null;
+        requireLearning(Boolean(submissionId), 'The evidence submission was not saved.', 'STORAGE_ERROR');
+      }
+      if (submissionId) {
+        const submission = await store?.getSubmission?.(submissionId);
+        requireLearning(submission && (submission.ownerId ?? submission.owner ?? submission.accountId) === scope.id
+          && (submission.noteId ?? submission.note_id) === instance.definitionId, 'Submission must belong to this participant and activity.', 'FORBIDDEN');
       }
       record.submissionId = submissionId;
     }
@@ -690,12 +780,12 @@ export function createLearningStore({
     }
 
     const scope = scopeFor(accountId);
-    const record = scope.guest
-      ? readGuestBlob().participations[id]
-      : await local.readOne('learningParticipations', id);
+    const record = await local.readOne('learningParticipations', id);
     requireLearning(record, 'That completion no longer exists.', 'NOT_FOUND');
     const instance = await getInstanceUnscoped(record.instanceId);
+    requireLearning(instance && instance.definitionId === record.definitionId && instance.participantIds.includes(record.accountId), 'Invalid persisted participation.');
     const isOrganizer = instance?.organizerId === scope.id;
+    requireLearning(record.accountId !== scope.id, 'A participant cannot verify their own completion.', 'FORBIDDEN');
     requireLearning(
       isOrganizer || await isStaff(scope.id),
       'Only the organizer or a reviewer may verify this completion.',
@@ -714,13 +804,7 @@ export function createLearningStore({
       verifiedBy: scope.id,
       updatedAt: nowIso(),
     };
-    if (scope.guest) {
-      const blob = readGuestBlob();
-      blob.participations[id] = next;
-      writeGuestBlob(blob);
-    } else {
-      await local.write('learningParticipations', next);
-    }
+    await local.write('learningParticipations', next);
     return next;
   }
 
@@ -739,30 +823,56 @@ export function createLearningStore({
     const empty = { instances: 0, participants: 0, participations: 0 };
     if (!guestId) return empty;
 
-    const instances = Object.values(blob.instances).filter((instance) => instance.ownerId === guestId);
-    const participants = Object.values(blob.participants).filter((participant) => participant.accountId === guestId);
-    const participations = Object.values(blob.participations).filter((record) => record.accountId === guestId);
+    const instances = Object.values(blob.instances).filter(instance => instance.ownerId === guestId).map(instance => {
+      const definition = definitionFor(instance.definitionId);
+      requireLearning(!instance.organizerId && definition.access === 'public' && definition.restrictions?.start === 'public', 'Guest import cannot grant organizer authority or restricted access.', 'FORBIDDEN');
+      checkInstanceStart(definition, { acknowledgedRequirements: instance.acknowledgedRequirements ?? [] });
+      validateInstance(instance);
+      requireLearning(instance.plannedAt == null || (typeof instance.plannedAt === 'string' && Number.isFinite(Date.parse(instance.plannedAt))), 'Invalid imported planned date.');
+      return { ...instance, organizerId: null };
+    });
+    const byId = new Map(instances.map(i => [i.id, i]));
+    const participants = instances.map(instance => ({ key: `${instance.id}:${guestId}`, instanceId: instance.id, accountId: guestId, joinedAt: instance.createdAt }));
+    const seen = new Set();
+    const participations = Object.values(blob.participations).filter(record => record.accountId === guestId).map(record => {
+      const instance = byId.get(record.instanceId);
+      requireLearning(instance && instance.definitionId === record.definitionId && !seen.has(instance.id), 'Invalid or duplicate imported participation.');
+      seen.add(instance.id);
+      requireLearning(definitionFor(instance.definitionId).completionMethods.includes(record.method), 'Invalid imported method.');
+      const artifactUrl = normalizeArtifactUrl(record.artifactUrl);
+      requireLearning(record.method !== 'evidence' || artifactUrl, 'Imported evidence requires an artifact URL.');
+      requireLearning(!record.submissionId, 'Guest imports cannot link account submissions.', 'FORBIDDEN');
+      return { ...record, status: completionStatusFor(record.method), artifactUrl, submissionId: null, verifiedBy: null, feedback: null };
+    });
     if (!instances.length && !participations.length) return empty;
 
     const counts = { instances: instances.length, participants: participants.length, participations: participations.length };
 
     if (remote) {
-      await callRpc('learning_import_guest', {
+      const imported = single(await callRpc('learning_import_guest', {
         p_payload: {
           instances: instances.map((instance) => ({ ...instance, ownerId: accountId })),
           participants: participants.map((participant) => ({ ...participant, accountId })),
           participations: participations.map((record) => ({ ...record, accountId })),
-          profile: blob.profiles[guestId] ?? null,
+          guestId,
         },
-      });
+      }));
+      requireLearning(imported?.instances === counts.instances && imported?.participations === counts.participations,
+        'The server did not confirm the complete import; guest records were retained.', 'STORAGE_ERROR');
     } else {
+      const existingInstances = new Map((await local.readAll('learningInstances')).map(i => [i.id, i]));
+      const existingParticipations = new Set((await local.readAll('learningParticipations')).map(p => p.id));
+      for (const instance of instances) {
+        const existing = existingInstances.get(`import:${accountId}:${instance.id}`);
+        requireLearning(!existing || (existing.ownerId === accountId && existing.definitionId === instance.definitionId), 'Import identity conflict.', 'FORBIDDEN');
+      }
       const entries = [
-        ...instances.map((instance) => ({ store: 'learningInstances', record: { ...instance, ownerId: accountId, updatedAt: nowIso() } })),
+        ...instances.filter(i => !existingInstances.has(`import:${accountId}:${i.id}`)).map((instance) => ({ store: 'learningInstances', record: { ...instance, id: `import:${accountId}:${instance.id}`, ownerId: accountId, updatedAt: nowIso() } })),
         ...participants.map((participant) => ({
           store: 'learningParticipants',
-          record: { ...participant, key: `${participant.instanceId}:${accountId}`, accountId },
+          record: { ...participant, instanceId: `import:${accountId}:${participant.instanceId}`, key: `import:${accountId}:${participant.instanceId}:${accountId}`, accountId },
         })),
-        ...participations.map((record) => ({ store: 'learningParticipations', record: { ...record, accountId } })),
+        ...participations.filter(p => !existingParticipations.has(`import:${accountId}:${p.instanceId}`)).map((record) => ({ store: 'learningParticipations', record: { ...record, id: `import:${accountId}:${record.instanceId}`, instanceId: `import:${accountId}:${record.instanceId}`, accountId } })),
       ];
       await local.writeAll(entries);
     }
@@ -782,7 +892,8 @@ export function createLearningStore({
 
   async function originalRole(accountId) {
     if (!accountId) return null;
-    if (remote) {      const rows = await callSelect('profiles', `select=role&id=eq.${encode(accountId)}`);
+    if (remote) {
+      const rows = await callSelect('profiles', `select=role&id=eq.${encode(accountId)}`);
       return single(rows)?.role ?? null;
     }
     if (typeof store?.listAccounts === 'function') {
@@ -797,6 +908,17 @@ export function createLearningStore({
     return role === 'reviewer' || role === 'admin';
   }
 
+  /** Issued reviewers can review independent evidence, not just session work. */
+  async function listReviewQueue({ accountId = null } = {}) {
+    requireLearning(accountId && await isStaff(accountId), 'An issued reviewer role is required.', 'FORBIDDEN');
+    if (remote) {
+      const rows = await callRpc('learning_list_review_queue', {});
+      return (rows ?? []).map(row => validateParticipation(participationFromRow(row)));
+    }
+    const rows = await local.readAll('learningParticipations');
+    return Promise.all(rows.filter(row => row.status === 'pending' && row.accountId !== accountId).map(validateLocalParticipation));
+  }
+
   /* ------------------------------------------------------------- surface --- */
 
   return {
@@ -808,10 +930,13 @@ export function createLearningStore({
     saveProfile,
     listInstances,
     getInstance,
+    getJoinPreview,
     createInstance,
     updateInstance,
     joinInstance,
     listParticipations,
+    listEvidenceForParticipation,
+    listReviewQueue,
     completeInstance,
     verifyParticipation,
     importGuest,

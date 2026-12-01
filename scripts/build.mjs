@@ -4,6 +4,7 @@ import { loadFrontmatterParser, loadVault } from '../reader/src/vault.js';
 import { createRenderer } from '../reader/src/render.js';
 import { buildCurriculum } from '../reader/src/curriculum.js';
 import { loadActivities } from '../reader/src/activities.js';
+import { activityRegistrySql } from '../reader/src/activity-registry.js';
 
 const root = resolve(process.env.VAULT_ROOT ?? 'vault');
 const out = resolve(process.env.OUT_DIR ?? 'dist');
@@ -108,5 +109,8 @@ shell = shell.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`)
   .replace('href="/styles.css"', 'href="./styles.css"')
   .replace('src="/app.js"', 'src="./app.js"');
 await writeFile(resolve(out, 'index.html'), shell);
+// This owner-applied projection keeps server enforcement in step with the same
+// Markdown catalog. It contains no credentials and is not executed by the app.
+await writeFile(resolve(out, 'learning-catalog.sql'), activityRegistrySql(activities));
 await writeFile(resolve(out, '.nojekyll'), '');
 console.log(`Built ${vault.notes.size} notes and ${activities.length} activities into dist/`);

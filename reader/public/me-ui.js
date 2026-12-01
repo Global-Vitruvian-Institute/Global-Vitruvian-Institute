@@ -13,9 +13,10 @@
  * throws into the page.
  */
 import {
-  el, button, section, facts, badge, caption, formatDate, field, checkbox, showEmpty,
+  el, button, section, facts, badge, caption, formatDate, checkbox, showEmpty,
 } from './ui-kit.js';
 import { ACCOUNT_TYPES, SELF_SELECTABLE_ROLES } from './learning-model.js';
+import { trackerStatus } from './activities-ui.js';
 
 const ACCOUNT_TYPE_LABELS = Object.freeze({
   learner: 'Learner',
@@ -23,9 +24,9 @@ const ACCOUNT_TYPE_LABELS = Object.freeze({
 });
 
 const STATUS_LABELS = Object.freeze({
-  completed: 'Completed',
-  verified: 'Verified',
-  pending: 'Pending',
+  completed: 'Self-reported completion',
+  verified: 'Verified participation',
+  pending: 'Awaiting verification',
   changes_requested: 'Changes requested',
 });
 
@@ -122,8 +123,8 @@ export function createMeUi({
   onChange = () => {},
 } = {}) {
   let host = null;
-  let errorNode = null;
   let destroyed = false;
+  let generation = 0;
 
   /** Settle a store promise into `{ value, error }` so nothing throws. */
   async function capture(promise) {
@@ -134,27 +135,8 @@ export function createMeUi({
     }
   }
 
-  function setError(error) {
-    if (!errorNode) return;
-    errorNode.textContent = error?.message ?? 'Something went wrong.';
-  }
-
-  /** Persist a profile edit, then announce, notify and refresh on success. */
-  async function commit(message, patch) {
-    if (!host || destroyed) return;
-    try {
-      await learning.saveProfile(accountId(), patch);
-    } catch (error) {
-      setError(error);
-      return;
-    }
-    announce(message);
-    onChange();
-    await refresh();
-  }
-
-  function buildIdentity(profile, signedIn) {
-    const node = section('Identity', 'page-section me-identity');
+  function buildIdentity(profile, signedIn, id, token) {
+    const node = section('Account', 'page-section me-identity');
     const acct = account();
     const rows = identityFacts(profile, definitions);
     if (acct) {
@@ -162,25 +144,33 @@ export function createMeUi({
       const displayName = acct.displayName ?? acct.name;
       if (displayName) rows.push(['Display name', displayName]);
     }
-    node.append(facts(rows));
+    node.append(facts(rows.filter(([label]) => label !== 'Qualifications')));
+    if (!signedIn) {
+      node.append(caption('Sign in using the account controls below to choose an organizing role. Guest learning stays in this browser until imported.'));
+      if (learning.guestDisclosure) node.append(caption(learning.guestDisclosure));
+      return node;
+    }
+    const editor = el('details', 'me-profile-editor');
+    editor.append(el('summary', 'page-label', 'Edit account type and roles'));
+    const form = el('form');
 
     const currentType = profile?.accountType ?? 'learner';
     const currentRoles = Array.isArray(profile?.roles) ? profile.roles : [];
     const typeFieldset = el('fieldset', 'page-field');
     typeFieldset.append(el('legend', 'page-label', 'Account type'));
     const typeControls = ACCOUNT_TYPES.map((type) => {
-      const built = field({
-        id: `me-account-type-${type}`,
-        label: ACCOUNT_TYPE_LABELS[type] ?? humanise(type),
-        type: 'radio',
-      });
-      built.control.name = 'me-account-type';
-      built.control.value = type;
-      built.control.checked = currentType === type;
-      typeFieldset.append(built.wrap);
-      return { type, control: built.control };
+      const row = el('label', 'page-checkbox');
+      const control = document.createElement('input');
+      control.id = `me-account-type-${type}`;
+      control.type = 'radio';
+      control.name = 'me-account-type';
+      control.value = type;
+      control.checked = currentType === type;
+      row.append(control, document.createTextNode(ACCOUNT_TYPE_LABELS[type] ?? humanise(type)));
+      typeFieldset.append(row);
+      return { type, control };
     });
-    node.append(typeFieldset);
+    form.append(typeFieldset);
 
     const readType = () => typeControls.find((entry) => entry.control.checked)?.type ?? currentType;
     const rolesFieldset = el('fieldset', 'page-field me-roles');
@@ -197,22 +187,31 @@ export function createMeUi({
       return { role, control: built.control };
     });
     const readRoles = () => roleControls.filter((entry) => entry.control.checked).map((entry) => entry.role);
-    for (const { control } of roleControls) {
-      control.addEventListener('change', () => commit('Roles saved.', { accountType: readType(), roles: readRoles() }));
-    }
-    for (const { control } of typeControls) {
-      control.addEventListener('change', () => commit('Account type saved.', { accountType: readType(), roles: readRoles() }));
-    }
-    node.append(rolesFieldset);
-
-    node.append(caption(
-      'Admin and reviewer roles are reserved and cannot be self-selected. Qualifications are issued rather than self-selected, and organizer vetting is deferred.',
-      'page-caption me-disclosure',
-    ));
-    if (!signedIn) {
-      node.append(caption('You are signed out. The records below belong to this browser.', 'page-caption me-disclosure'));
-      node.append(caption(learning?.guestDisclosure ?? '', 'page-caption me-disclosure'));
-    }
+    form.append(rolesFieldset, caption('Account type and roles are self-selected. Educators and organizers use the same learning activities as learners.'));
+    const error = el('p', 'page-error');
+    error.setAttribute('role', 'alert');
+    const save = button('Save account type and roles');
+    save.type = 'submit';
+    let busy = false;
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (busy || destroyed || token !== generation || accountId() !== id) return;
+      busy = true;
+      save.disabled = true;
+      error.textContent = '';
+      try {
+        await learning.saveProfile(id, { accountType: readType(), roles: readRoles() });
+        if (destroyed || token !== generation || accountId() !== id) return;
+        announce('Account type and roles saved.');
+        await refresh();
+        if (!destroyed && accountId() === id) onChange();
+      } catch (failure) {
+        if (token === generation && accountId() === id) error.textContent = failure?.message ?? 'Account changes could not be saved.';
+      } finally { busy = false; save.disabled = false; }
+    });
+    form.append(error, save);
+    editor.append(form);
+    node.append(editor);
     return node;
   }
 
@@ -224,7 +223,9 @@ export function createMeUi({
     if (summary.credentials.length) {
       for (const credential of summary.credentials) {
         const item = el('li', 'me-credential');
-        item.append(el('span', 'me-credential-title', credential.title));
+        const title = el('a', 'me-credential-title', credential.title);
+        title.href = `./?view=activities&instance=${encodeURIComponent(credential.instanceId)}`;
+        item.append(title);
         item.append(badge(
           STATUS_LABELS[credential.status] ?? humanise(credential.status),
           `activity-status activity-status-${credential.status}`,
@@ -238,7 +239,7 @@ export function createMeUi({
       }
       node.append(list);
     } else {
-      showEmpty(list, 'Nothing completed yet.');
+      showEmpty(list, 'No completion credentials yet. Completed self-reports and verified participation appear here.');
       node.append(list);
     }
 
@@ -251,24 +252,37 @@ export function createMeUi({
     }
     node.append(counts);
     node.append(caption(
-      'A credential records completed or verified participation. It is never inferred from a role or a qualification.',
+      'Self-reported completion is not verified participation. These records do not claim official accreditation.',
       'page-caption',
     ));
     return node;
   }
 
-  function buildActivities(instances) {
+  function buildQualifications(profile) {
+    const node = section('Qualifications and badges', 'page-section me-qualifications');
+    const qualifications = Array.isArray(profile?.qualifications) ? profile.qualifications : [];
+    if (qualifications.length) {
+      const list = el('ul');
+      for (const entry of qualifications) list.append(el('li', '', qualificationLabel(entry)));
+      node.append(list);
+    } else node.append(caption('No qualifications recorded.'));
+    node.append(caption('No badges are available in this view. Qualifications are separate from activity completion and self-selected roles.'));
+    return node;
+  }
+
+  function buildActivities(instances, participations = []) {
     const node = section('Your activities', 'page-section me-activity-summary');
     const list = Array.isArray(instances) ? instances : [];
-    const planned = list.filter((instance) => instance?.state === 'planned').length;
-    const active = list.filter((instance) => instance?.state === 'active').length;
+    const records = new Map((participations ?? []).map(record => [record.instanceId, record]));
+    const planned = list.filter(instance => trackerStatus(instance, records.get(instance.id)) === 'planned').length;
+    const active = list.filter(instance => trackerStatus(instance, records.get(instance.id)) === 'active').length;
     node.append(caption(
       `You have ${planned} planned and ${active} active ${planned + active === 1 ? 'instance' : 'instances'}.`,
       'page-caption',
     ));
     const actions = el('div', 'page-actions');
     const open = button('View your activities', 'page-button page-button-secondary');
-    open.addEventListener('click', () => openView('activities'));
+    open.addEventListener('click', () => openView('activities', { section: 'my-activities' }));
     actions.append(open);
     node.append(actions);
     return node;
@@ -277,30 +291,55 @@ export function createMeUi({
   async function render() {
     if (!host || destroyed) return;
     const id = accountId();
-    const [participations, instances, profile] = await Promise.all([
+    const token = ++generation;
+    const container = host;
+    container.replaceChildren();
+    const [participations, instances, profile, guestInstances] = await Promise.all([
       capture(learning.listParticipations({ accountId: id })),
       capture(learning.listInstances({ accountId: id })),
       capture(learning.getProfile(id)),
+      id && typeof learning.importGuest === 'function' ? capture(learning.listInstances({ accountId: null })) : { value: [] },
     ]);
 
+    if (destroyed || token !== generation || accountId() !== id || host !== container) return;
     const fallbackProfile = { accountType: 'learner', roles: [], qualifications: [] };
     const fragment = document.createDocumentFragment();
-    fragment.append(buildIdentity(profile.value ?? fallbackProfile, Boolean(id)));
     fragment.append(buildCredentials(participations.value));
-    fragment.append(buildActivities(instances.value));
+    fragment.append(buildQualifications(profile.value ?? fallbackProfile));
+    fragment.append(buildActivities(instances.value, participations.value));
+    fragment.append(buildIdentity(profile.value ?? fallbackProfile, Boolean(id), id, token));
+    if (id && guestInstances.value?.length) {
+      const panel = section('Saved in this browser', 'page-section me-guest-import');
+      panel.append(caption(`${guestInstances.value.length} guest activities are separate from this account. Import them to keep their plans, notes and completion records with your account.`));
+      const importButton = button('Import browser activities', 'page-button-secondary');
+      const message = el('p', 'page-error'); message.setAttribute('role', 'alert');
+      importButton.addEventListener('click', async () => {
+        if (importButton.disabled || destroyed || token !== generation || accountId() !== id) return;
+        importButton.disabled = true;
+        try {
+          await learning.importGuest(id);
+          if (destroyed || token !== generation || accountId() !== id) return;
+          announce('Browser activities imported.'); await refresh();
+        } catch (error) {
+          if (token === generation && accountId() === id) message.textContent = error?.message ?? 'Import failed. Browser activities have been kept.';
+        } finally { importButton.disabled = false; }
+      });
+      panel.append(importButton, message); fragment.append(panel);
+    }
 
-    errorNode = el('p', 'page-error');
+    const errorNode = el('p', 'page-error');
     errorNode.setAttribute('role', 'alert');
     fragment.append(errorNode);
     const firstError = participations.error ?? instances.error ?? profile.error;
-    if (firstError) setError(firstError);
+    if (firstError) errorNode.textContent = firstError?.message ?? 'Account records could not be loaded.';
 
-    host.replaceChildren(fragment);
+    container.replaceChildren(fragment);
   }
 
   /** Read the store and draw the region. The caller owns the container. */
   async function mount(container) {
     if (!container) return;
+    destroyed = false;
     host = container;
     await render();
   }
@@ -313,9 +352,9 @@ export function createMeUi({
   /** Clear the region and stop drawing into it. */
   function destroy() {
     destroyed = true;
+    generation += 1;
     if (host) host.replaceChildren();
     host = null;
-    errorNode = null;
   }
 
   return { mount, refresh, destroy };

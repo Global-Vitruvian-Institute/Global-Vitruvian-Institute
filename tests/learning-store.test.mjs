@@ -9,7 +9,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { IDBFactory } from 'fake-indexeddb';
-import { LEARNING_DEFINITIONS, LEARNING_DEFINITION_BY_ID, LearningError } from '../reader/public/learning-model.js';
+import { LearningError } from '../reader/public/learning-model.js';
+import { loadActivities } from '../reader/src/activities.js';
+import { loadVault, loadFrontmatterParser } from '../reader/src/vault.js';
+await loadFrontmatterParser();
+const LEARNING_DEFINITIONS = await loadActivities('activities', await loadVault('vault'));
+const LEARNING_DEFINITION_BY_ID = Object.fromEntries(LEARNING_DEFINITIONS.map(d => [d.id, d]));
 import { createDemoStore, DEMO_DB_NAME } from '../reader/public/demo-store.js';
 import { createLearningStore, GUEST_STORAGE_KEY } from '../reader/public/learning-store.js';
 
@@ -33,6 +38,34 @@ async function newAccount(demo, email) {
   const { account } = await demo.signIn(email, '482913');
   return account;
 }
+
+test('guest catalog/account reads do not require or create writable storage', async () => {
+  let writes = 0;
+  const learning = createLearningStore({ definitions: LEARNING_DEFINITIONS, storage: {
+    getItem: () => null,
+    setItem: () => { writes++; throw new Error('Storage disabled'); },
+  } });
+  assert.deepEqual(await learning.listInstances(), []);
+  assert.deepEqual(await learning.listParticipations(), []);
+  assert.equal(await learning.getInstance('not-a-saved-instance'), null);
+  assert.equal((await learning.getProfile(null)).accountType, 'learner');
+  assert.equal(writes, 0);
+  await assert.rejects(learning.createInstance({ definitionId: 'Breath' }), /could not be saved/);
+});
+
+test('issued reviewers can find independent evidence; self-selected organizers cannot take that queue', async () => {
+  const { demo, learning, account } = await signedInLocal();
+  const instance = await learning.createInstance({ definitionId: 'community-observation-project', accountId: account.id, state: 'active' });
+  const record = await learning.completeInstance(instance.id, { accountId: account.id, method: 'evidence', artifactUrl: 'https://example.test/synthetic-work' });
+  const organizer = await newAccount(demo, 'organizer-queue@example.test');
+  await learning.saveProfile(organizer.id, { accountType: 'educator-organizer' });
+  await assert.rejects(learning.listReviewQueue({ accountId: organizer.id }), /issued reviewer/);
+  const reviewer = await newAccount(demo, 'admin@vitruvian.demo');
+  assert.deepEqual((await learning.listReviewQueue({ accountId: reviewer.id })).map(r => r.id), [record.id]);
+  await learning.verifyParticipation(record.id, { accountId: reviewer.id, status: 'verified' });
+  assert.deepEqual(await learning.listReviewQueue({ accountId: reviewer.id }), []);
+  assert.equal((await learning.credentialsFor(account.id))[0].status, 'verified');
+});
 
 /* ------------------------------------------------------------- lifecycle --- */
 
@@ -77,52 +110,50 @@ test('a signed-in learner plans, starts, completes and is credited', async () =>
 });
 
 test('an evidence completion waits for review, then a decision is recorded', async () => {
-  const { learning, account } = await signedInLocal();
-  await learning.saveProfile(account.id, { accountType: 'educator-organizer', roles: ['educator'] });
+  const { demo, learning, account: organizer } = await signedInLocal();
+  await learning.saveProfile(organizer.id, { accountType: 'educator-organizer', roles: ['educator'] });
   const instance = await learning.createInstance({
     definitionId: 'community-observation-project',
-    accountId: account.id,
-    organizerId: account.id,
+    accountId: organizer.id,
+    organizerId: organizer.id,
     state: 'active',
   });
+  const account = await newAccount(demo, 'participant@example.com');
+  await learning.joinInstance(instance.id, { accountId: account.id });
 
   const pending = await learning.completeInstance(instance.id, {
     accountId: account.id,
     method: 'evidence',
-    submissionId: 'submission-1',
+    artifactUrl: 'https://example.com/notes',
     reflection: 'Notes attached.',
   });
   assert.equal(pending.status, 'pending');
-  assert.equal(pending.submissionId, 'submission-1');
+  assert.equal(pending.artifactUrl, 'https://example.com/notes');
   assert.equal((await learning.credentialsFor(account.id)).length, 0);
 
-  const verified = await learning.verifyParticipation(pending.id, {
-    accountId: account.id,
-    status: 'verified',
-  });
-  assert.equal(verified.status, 'verified');
-  assert.equal((await learning.credentialsFor(account.id)).length, 1);
-
-  const changes = await learning.completeInstance(instance.id, {
-    accountId: account.id,
-    method: 'evidence',
-    submissionId: 'submission-2',
-  });
+  await assert.rejects(() => learning.verifyParticipation(pending.id, { accountId: account.id, status: 'verified' }), e => e.code === 'FORBIDDEN');
+  const changes = pending;
   await assert.rejects(
-    () => learning.verifyParticipation(changes.id, { accountId: account.id, status: 'changes_requested' }),
+    () => learning.verifyParticipation(changes.id, { accountId: organizer.id, status: 'changes_requested' }),
     (error) => error.code === 'VALIDATION',
   );
   const decided = await learning.verifyParticipation(changes.id, {
-    accountId: account.id,
+    accountId: organizer.id,
     status: 'changes_requested',
     feedback: 'Add a date.',
   });
   assert.equal(decided.status, 'changes_requested');
   assert.equal(decided.feedback, 'Add a date.');
   await assert.rejects(
-    () => learning.verifyParticipation(decided.id, { accountId: account.id, status: 'verified' }),
+    () => learning.verifyParticipation(decided.id, { accountId: organizer.id, status: 'verified' }),
     (error) => error.code === 'INVALID_TRANSITION',
   );
+  const resubmitted = await learning.completeInstance(instance.id, { accountId: account.id, method: 'evidence', artifactUrl: 'https://example.com/revised' });
+  assert.equal(resubmitted.id, pending.id);
+  assert.equal(resubmitted.status, 'pending');
+  const verified = await learning.verifyParticipation(pending.id, { accountId: organizer.id, status: 'verified' });
+  assert.equal(verified.status, 'verified');
+  assert.equal((await learning.credentialsFor(account.id)).length, 1);
 });
 
 test('an evidence upload writes a submission and links it, or leaves nothing behind', async () => {
@@ -150,8 +181,9 @@ test('an evidence upload writes a submission and links it, or leaves nothing beh
   const failing = { ...demo, createSubmission: async () => { throw new Error('disk full'); } };
   const fragile = createLearningStore({ store: failing, definitions: LEARNING_DEFINITIONS });
   const before = (await fragile.listParticipations({ accountId: account.id })).length;
+  const another = await fragile.createInstance({ definitionId: 'community-observation-project', accountId: account.id });
   await assert.rejects(
-    () => fragile.completeInstance(instance.id, { accountId: account.id, method: 'evidence', evidence: [file] }),
+    () => fragile.completeInstance(another.id, { accountId: account.id, method: 'evidence', evidence: [file] }),
     /disk full/,
   );
   const after = await fragile.listParticipations({ accountId: account.id });
@@ -179,12 +211,15 @@ test('a participant completing does not complete the instance for everyone', asy
   assert.equal(fresh.state, 'active', 'the instance is still active');
   assert.equal((await learning.listParticipations({ accountId: participantA.id })).length, 1);
   assert.equal((await learning.listParticipations({ accountId: participantB.id })).length, 0);
+  await learning.updateInstance(instance.id, { state: 'completed' }, { accountId: organizer.id });
+  await learning.completeInstance(instance.id, { accountId: participantB.id, method: 'self-report' });
+  assert.equal((await learning.getInstance(instance.id, { accountId: organizer.id })).state, 'completed');
 
   // The organizer sees both participants; a stranger sees nothing.
   const stranger = await newAccount(demo, 'c@example.com');
   assert.equal(await learning.getInstance(instance.id, { accountId: stranger.id }), null);
   const forOrganizer = await learning.listParticipations({ accountId: organizer.id, instanceId: instance.id });
-  assert.equal(forOrganizer.length, 1);
+  assert.equal(forOrganizer.length, 2);
 });
 
 test('permissions: only the owner or organizer may change or verify', async () => {
@@ -282,6 +317,17 @@ test('required acknowledgements are enforced by the store', async () => {
 });
 
 /* -------------------------------------------------------- guest behavior --- */
+
+test('joining collects enforced requirements without treating recommendations as gates', async () => {
+  const { demo, account: organizer } = await signedInLocal();
+  const definition = { ...LEARNING_DEFINITION_BY_ID.Breath, requirements: [{ kind: 'requirement', key: 'agree', text: 'Agree.' }, { kind: 'recommendation', key: 'optional', text: 'Optional.' }] };
+  const learning = createLearningStore({ store: demo, definitions: [definition] });
+  await learning.saveProfile(organizer.id, { roles: ['organizer'] });
+  const instance = await learning.createInstance({ definitionId: definition.id, accountId: organizer.id, organizerId: organizer.id, acknowledgedRequirements: ['agree'] });
+  const participant = await newAccount(demo, 'ack-join@example.com');
+  await assert.rejects(() => learning.joinInstance(instance.id, { accountId: participant.id }), e => e.code === 'ACKNOWLEDGEMENT_REQUIRED');
+  await learning.joinInstance(instance.id, { accountId: participant.id, acknowledgedRequirements: ['agree'] });
+});
 
 test('guest learning is stored locally, disclosed, and cannot upload evidence', async () => {
   const storage = memoryStorage();
@@ -413,6 +459,91 @@ function stubRemote() {
   return { client, calls };
 }
 
+test('evidence API delegates only after remote authorization; link plus files still uploads', async () => {
+  const { client, calls } = stubRemote();
+  const originalRpc = client.rpc;
+  let allowed = true;
+  let reference = 'uploaded';
+  client.rpc = async (fn, args) => {
+    if (fn === 'learning_get_evidence_reference') {
+      calls.push({ fn, args });
+      if (!allowed) throw new LearningError('Forbidden', 'FORBIDDEN');
+      return { submission_id: reference };
+    }
+    return originalRpc(fn, args);
+  };
+  const files = [{ name: 'notes.txt', type: 'text/plain', size: 3, bytes: new Uint8Array([1, 2, 3]).buffer }];
+  let uploads = 0;
+  let reads = 0;
+  const learning = createLearningStore({ definitions: LEARNING_DEFINITIONS.map(d => d.id === 'Breath' ? { ...d, completionMethods: ['self-report', 'evidence'] } : d), store: {
+    remote: true, client,
+    async createSubmission(input) { uploads++; assert.deepEqual(input.evidence, files); return { id: 'uploaded' }; },
+    async listEvidence(id) { reads++; assert.equal(id, 'uploaded'); return files; },
+  } });
+  const completed = await learning.completeInstance('remote-1', { accountId: 'acct-1', method: 'evidence', artifactUrl: 'https://example.test/link', evidence: files });
+  assert.equal(uploads, 1);
+  assert.equal(completed.submissionId, 'uploaded');
+  assert.equal(calls.find(c => c.fn === 'learning_complete_instance').args.p_artifact_url, 'https://example.test/link');
+  assert.equal(reads, 0, 'completion never downloads files');
+  assert.deepEqual(await learning.listEvidenceForParticipation('part-1', { accountId: 'acct-1' }), files);
+  assert.deepEqual(calls.at(-1), { fn: 'learning_get_evidence_reference', args: { p_participation_id: 'part-1' } });
+  reference = null;
+  assert.deepEqual(await learning.listEvidenceForParticipation('part-1', { accountId: 'acct-1' }), []);
+  allowed = false;
+  await assert.rejects(() => learning.listEvidenceForParticipation('part-1', { accountId: 'forged' }), e => e.code === 'FORBIDDEN');
+  await assert.rejects(() => learning.listEvidenceForParticipation('part-1'), e => e.code === 'FORBIDDEN');
+  assert.equal(reads, 1);
+});
+
+test('local evidence reads admit only owner, linked organizer or reviewer, never unrelated legacy files', async () => {
+  const { demo, learning, account: organizer } = await signedInLocal();
+  await learning.saveProfile(organizer.id, { roles: ['organizer'] });
+  const instance = await learning.createInstance({ definitionId: 'community-observation-project', accountId: organizer.id, organizerId: organizer.id });
+  const participant = await newAccount(demo, 'evidence-owner@example.test');
+  await learning.joinInstance(instance.id, { accountId: participant.id });
+  const file = { name: 'notes.txt', type: 'text/plain', size: 3, bytes: new Uint8Array([1, 2, 3]).buffer };
+  const legacy = await demo.createSubmission({ accountId: participant.id, noteId: instance.definitionId, noteTitle: instance.title, evidence: [{ ...file, name: 'legacy.txt' }] });
+  const completion = await learning.completeInstance(instance.id, { accountId: participant.id, method: 'evidence', artifactUrl: 'https://example.test/link', evidence: [file] });
+  assert.ok(completion.submissionId);
+  assert.notEqual(completion.submissionId, legacy.submission?.id ?? legacy.id);
+  for (const accountId of [participant.id, organizer.id]) {
+    const records = await learning.listEvidenceForParticipation(completion.id, { accountId });
+    assert.deepEqual(records.map(r => r.name), ['notes.txt']);
+    assert.deepEqual(new Uint8Array(records[0].bytes), new Uint8Array([1, 2, 3]));
+  }
+  const outsider = await newAccount(demo, 'unrelated@example.test');
+  await learning.joinInstance(instance.id, { accountId: outsider.id });
+  await assert.rejects(() => learning.listEvidenceForParticipation(completion.id, { accountId: outsider.id }), e => e.code === 'FORBIDDEN');
+  await learning.saveProfile(outsider.id, { roles: ['organizer'] });
+  await learning.createInstance({ definitionId: instance.definitionId, accountId: outsider.id, organizerId: outsider.id });
+  await assert.rejects(() => learning.listEvidenceForParticipation(completion.id, { accountId: outsider.id }), e => e.code === 'FORBIDDEN');
+  await assert.rejects(() => learning.listEvidenceForParticipation(legacy.submission?.id ?? legacy.id, { accountId: organizer.id }), e => e.code === 'FORBIDDEN');
+  const reviewerStore = { ...demo, listAccounts: async () => [{ id: 'reviewer', role: 'reviewer' }] };
+  const reviewed = createLearningStore({ store: reviewerStore, definitions: LEARNING_DEFINITIONS });
+  assert.equal((await reviewed.listEvidenceForParticipation(completion.id, { accountId: 'reviewer' })).length, 1);
+  await assert.rejects(() => learning.listEvidenceForParticipation(completion.id), e => e.code === 'FORBIDDEN');
+
+  // Existing submission size validation still runs with a URL present.
+  for (const invalid of [{ ...file, size: 0 }, { ...file, size: 26214401 }]) {
+    const next = await learning.createInstance({ definitionId: instance.definitionId, accountId: participant.id });
+    await assert.rejects(() => learning.completeInstance(next.id, { accountId: participant.id, method: 'evidence', artifactUrl: 'https://example.test/link', evidence: [invalid] }));
+    assert.deepEqual(await learning.listParticipations({ accountId: participant.id, instanceId: next.id }), []);
+  }
+});
+
+test('guests cannot save organizing roles; coordination does not imply an organizer gate', async () => {
+  const storage = memoryStorage();
+  const definition = { ...LEARNING_DEFINITION_BY_ID.Breath, coordination: 'organized' };
+  const learning = createLearningStore({ storage, definitions: [definition] });
+  for (const role of ['organizer', 'educator', 'facilitator']) {
+    await assert.rejects(() => learning.saveProfile(null, { roles: [role] }), e => e.code === 'FORBIDDEN');
+  }
+  assert.deepEqual((await learning.getProfile()).roles, []);
+  assert.equal((await learning.createInstance({ definitionId: definition.id })).organizerId, null);
+  const restricted = createLearningStore({ storage, definitions: [{ ...definition, access: 'restricted' }] });
+  await assert.rejects(() => restricted.createInstance({ definitionId: definition.id }), e => e.code === 'FORBIDDEN');
+});
+
 test('the remote path calls the documented RPCs', async () => {
   const { client, calls } = stubRemote();
   const learning = createLearningStore({
@@ -424,6 +555,7 @@ test('the remote path calls the documented RPCs', async () => {
   assert.equal(instance.ownerId, 'acct-1');
   assert.deepEqual(instance.participantIds, ['acct-1']);
   assert.equal(calls[0].fn, 'learning_create_instance');
+  assert.deepEqual(calls[0].args.p_acknowledged_requirements, []);
 
   const participation = await learning.completeInstance(instance.id, {
     accountId: 'acct-1',
@@ -455,6 +587,87 @@ test('a missing learning migration is surfaced, never faked', async () => {
     () => learning.createInstance({ definitionId: 'Breath', accountId: 'acct-1' }),
     (error) => error instanceof LearningError && error.code === 'MIGRATION_MISSING',
   );
+});
+
+test('invitation previews reveal no private notes or roster; participants see only their own work', async () => {
+  const { demo, learning, account: organizer } = await signedInLocal();
+  await learning.saveProfile(organizer.id, { roles: ['facilitator'] });
+  const instance = await learning.createInstance({ definitionId: 'listening-exchange', accountId: organizer.id, organizerId: organizer.id, notes: 'private' });
+  const a = await newAccount(demo, 'preview-a@example.com');
+  const b = await newAccount(demo, 'preview-b@example.com');
+  assert.equal(await learning.getInstance(instance.id, { accountId: a.id }), null);
+  const preview = await learning.getJoinPreview(instance.id, { accountId: a.id });
+  assert.deepEqual(Object.keys(preview).sort(), ['definitionId', 'id', 'plannedAt', 'state', 'title']);
+  await assert.rejects(() => learning.completeInstance(instance.id, { accountId: a.id, method: 'self-report' }), e => e.code === 'FORBIDDEN');
+  await learning.joinInstance(instance.id, { accountId: a.id });
+  await learning.joinInstance(instance.id, { accountId: b.id });
+  await learning.completeInstance(instance.id, { accountId: a.id, method: 'self-report', reflection: 'a private reflection' });
+  assert.deepEqual(await learning.listParticipations({ accountId: b.id, instanceId: instance.id }), []);
+  assert.deepEqual((await learning.getInstance(instance.id, { accountId: b.id })).participantIds, [b.id]);
+  await assert.rejects(() => learning.updateInstance(instance.id, { state: 'active' }, { accountId: b.id }), e => e.code === 'FORBIDDEN');
+});
+
+test('duplicate concurrent completions are rejected and guest artifact links need no upload', async () => {
+  const storage = memoryStorage();
+  const learning = createLearningStore({ definitions: LEARNING_DEFINITIONS, storage });
+  const instance = await learning.createInstance({ definitionId: 'listening-exchange' });
+  const results = await Promise.allSettled([1, 2].map(() => learning.completeInstance(instance.id, { method: 'evidence', artifactUrl: 'https://example.com/evidence' })));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find(r => r.status === 'fulfilled').value.status, 'pending');
+  assert.equal((await learning.listParticipations()).length, 1);
+});
+
+test('organizer completion is pending and cannot be self-verified', async () => {
+  const { demo, account } = await signedInLocal();
+  const definition = { ...LEARNING_DEFINITION_BY_ID.Breath, completionMethods: ['organizer'] };
+  const learning = createLearningStore({ store: demo, definitions: [definition] });
+  const instance = await learning.createInstance({ definitionId: definition.id, accountId: account.id });
+  const participation = await learning.completeInstance(instance.id, { accountId: account.id, method: 'organizer' });
+  assert.equal(participation.status, 'pending');
+  assert.deepEqual(await learning.credentialsFor(account.id), []);
+  await assert.rejects(() => learning.verifyParticipation(participation.id, { accountId: account.id, status: 'verified' }), e => e.code === 'FORBIDDEN');
+});
+
+test('guest import strips forged verification, refuses organizer authority and preserves retry identity', async () => {
+  const storage = memoryStorage();
+  const guest = createLearningStore({ definitions: LEARNING_DEFINITIONS, storage });
+  const instance = await guest.createInstance({ definitionId: 'listening-exchange' });
+  const participation = await guest.completeInstance(instance.id, { method: 'evidence', artifactUrl: 'https://example.com/evidence' });
+  const blob = JSON.parse(storage.getItem(GUEST_STORAGE_KEY));
+  blob.participations[participation.id].status = 'verified';
+  blob.participations[participation.id].verifiedBy = 'forged-reviewer';
+  storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(blob));
+  assert.deepEqual(await guest.credentialsFor(null), []);
+  const { demo, account } = await signedInLocal();
+  const learning = createLearningStore({ store: demo, definitions: LEARNING_DEFINITIONS, storage });
+  await learning.importGuest(account.id);
+  let imported = await learning.listParticipations({ accountId: account.id });
+  assert.equal(imported[0].status, 'pending');
+  // Simulate success followed by failure to clear browser storage.
+  storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(blob));
+  await learning.importGuest(account.id);
+  imported = await learning.listParticipations({ accountId: account.id });
+  assert.equal(imported.length, 1);
+  assert.equal((await learning.listInstances({ accountId: account.id })).length, 1);
+  blob.instances[instance.id].organizerId = account.id;
+  storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(blob));
+  await assert.rejects(() => learning.importGuest(account.id), e => e.code === 'FORBIDDEN');
+  assert.ok(JSON.parse(storage.getItem(GUEST_STORAGE_KEY)).instances[instance.id]);
+});
+
+test('remote guest timeout leaves stable source IDs and sanitized payload for retry', async () => {
+  const storage = memoryStorage();
+  const guest = createLearningStore({ definitions: LEARNING_DEFINITIONS, storage });
+  const instance = await guest.createInstance({ definitionId: 'Breath' });
+  await guest.completeInstance(instance.id, { method: 'self-report' });
+  const payloads = [];
+  const client = { async rpc(fn, args) { payloads.push(args.p_payload); if (payloads.length === 1) throw new Error('timeout after commit'); return { instances: 1, participants: 1, participations: 1 }; } };
+  const learning = createLearningStore({ definitions: LEARNING_DEFINITIONS, storage, store: { remote: true, client } });
+  await assert.rejects(() => learning.importGuest('account'), /timeout/);
+  await learning.importGuest('account');
+  assert.deepEqual(payloads[0], payloads[1]);
+  assert.equal(payloads[0].instances[0].id, instance.id);
+  assert.equal((await learning.listInstances()).length, 0);
 });
 
 test('an unavailable store refuses account work instead of pretending', async () => {

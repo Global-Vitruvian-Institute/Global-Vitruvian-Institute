@@ -343,6 +343,14 @@ function embedHtml(inner, vault, fromId) {
 
 function rewriteHref(href, noteId, vault) {
   if (!href) return null
+  // Authored platform links are routes, not unresolved vault filenames. Keep
+  // them relative for project-subpath hosting and do not attach a note id.
+  if (/^(?:\.\/)?\?/.test(href)) {
+    const url = new URL(href, 'https://reader.invalid/')
+    if (['activities', 'organize'].includes(url.searchParams.get('view'))) {
+      return { href: `./${url.search}${url.hash}` }
+    }
+  }
   if (/^(?:[a-z][a-z0-9+.-]*:)/i.test(href)) {
     return /^mailto:|^https?:/i.test(href) ? { external: true, href } : null
   }

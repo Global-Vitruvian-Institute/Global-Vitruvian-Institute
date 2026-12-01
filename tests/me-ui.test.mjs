@@ -77,6 +77,86 @@ test('the module imports without a DOM and exposes the Me API', () => {
   assert.equal(typeof ui.destroy, 'function');
 });
 
+// Minimal DOM for behavioral unit tests; no browser or shared production helpers.
+function dom() {
+  class Node {
+    constructor(tag) { this.tagName = tag; this.children = []; this.events = {}; this.value = ''; this.text = ''; this.classList = { add() {} }; }
+    set textContent(value) { this.text = String(value); this.children = []; }
+    get textContent() { return this.text + this.children.map(x => x.textContent).join(''); }
+    append(...nodes) { this.children.push(...nodes); if (this.tagName === 'select' && !this.value) this.value = nodes[0]?.value ?? ''; }
+    replaceChildren(...nodes) { this.text = ''; this.children = nodes; }
+    setAttribute() {}
+    addEventListener(name, fn) { (this.events[name] ??= []).push(fn); }
+    async fire(name) { await Promise.all((this.events[name] ?? []).map(fn => fn({ preventDefault() {} }))); }
+  }
+  const document = { createElement: tag => new Node(tag), createTextNode: text => { const n = new Node('#text'); n.textContent = text; return n; }, createDocumentFragment: () => new Node('fragment') };
+  return { document, host: new Node('host'), all: function all(node, predicate) { return [...(predicate(node) ? [node] : []), ...node.children.flatMap(child => all(child, predicate))]; } };
+}
+
+function learningStub(overrides = {}) {
+  return {
+    getProfile: async () => ({ accountType: 'learner', roles: [], qualifications: [] }),
+    listParticipations: async () => [], listInstances: async () => [], ...overrides,
+  };
+}
+
+test('Me orders records first, saves roles explicitly once, then notifies after its render', async () => {
+  const { document, host, all } = dom();
+  globalThis.document = document;
+  try {
+    const calls = [];
+    let resolveSave;
+    const learning = learningStub({ saveProfile: (id, patch) => { calls.push([id, patch]); return new Promise(resolve => { resolveSave = resolve; }); } });
+    const ui = createMeUi({ learning, accountId: () => 'alice', onChange: () => calls.push(host.textContent.includes('Credentials') ? 'rendered' : 'missing') });
+    await ui.mount(host);
+    const headings = all(host, n => n.tagName === 'h2').map(n => n.textContent);
+    assert.deepEqual(headings, ['Credentials', 'Qualifications and badges', 'Your activities', 'Account']);
+    assert.equal(all(host, n => n.tagName === 'details').length, 1);
+    const role = all(host, n => n.id === 'me-role-organizer')[0];
+    role.checked = true;
+    await role.fire('change');
+    assert.equal(calls.length, 0);
+    const form = all(host, n => n.tagName === 'form')[0];
+    const first = form.fire('submit');
+    await form.fire('submit');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'alice');
+    assert.ok(calls[0][1].roles.includes('organizer'));
+    resolveSave();
+    await first;
+    assert.equal(calls[1], 'rendered');
+    ui.destroy();
+  } finally { delete globalThis.document; }
+});
+
+test('guest Me has no role editor and stale account renders cannot commit', async () => {
+  const { document, host, all } = dom();
+  globalThis.document = document;
+  try {
+    let id = null;
+    let resolveOld;
+    const ui = createMeUi({ accountId: () => id, learning: learningStub({
+      getProfile: account => account === 'old' ? new Promise(resolve => { resolveOld = resolve; }) : Promise.resolve({ accountType: 'learner', roles: [], qualifications: [account ?? 'Guest record'] }),
+    }) });
+    await ui.mount(host);
+    assert.equal(all(host, n => n.tagName === 'form').length, 0);
+    id = 'old';
+    const stale = ui.refresh();
+    id = 'new';
+    await ui.refresh();
+    resolveOld({ qualifications: ['PRIVATE OLD DATA'] });
+    await stale;
+    assert.ok(!host.textContent.includes('PRIVATE OLD DATA'));
+    assert.ok(host.textContent.includes('new'));
+    id = 'old';
+    const destroyed = ui.refresh();
+    ui.destroy();
+    resolveOld({ qualifications: ['PRIVATE OLD DATA'] });
+    await destroyed;
+    assert.equal(host.children.length, 0);
+  } finally { delete globalThis.document; }
+});
+
 test('the source carries the credentials hook and no inline style element', () => {
   const source = readFileSync(new URL('../reader/public/me-ui.js', import.meta.url), 'utf8');
   assert.ok(source.includes('me-credentials'));

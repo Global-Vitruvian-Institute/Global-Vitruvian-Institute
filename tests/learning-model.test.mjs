@@ -6,8 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ACCOUNT_TYPES,
-  LEARNING_DEFINITIONS,
-  LEARNING_DEFINITION_BY_ID,
+  LEARNING_DEFINITIONS as DEFAULT_DEFINITIONS,
   LearningError,
   SELF_SELECTABLE_ROLES,
   assertStateTransition,
@@ -24,6 +23,12 @@ import {
   validateDefinition,
 } from '../reader/public/learning-model.js';
 
+import { loadActivities } from '../reader/src/activities.js';
+import { loadVault, loadFrontmatterParser } from '../reader/src/vault.js';
+await loadFrontmatterParser();
+const LEARNING_DEFINITIONS = await loadActivities('activities', await loadVault('vault'));
+const LEARNING_DEFINITION_BY_ID = Object.fromEntries(LEARNING_DEFINITIONS.map(d => [d.id, d]));
+
 const AVAILABLE_IDS = [
   'Breath',
   'Movement',
@@ -37,8 +42,9 @@ const EXAMPLE_IDS = ['community-workshop', 'vitruvian-field-visit'];
 test('the catalog publishes six available and two example definitions', () => {
   const available = LEARNING_DEFINITIONS.filter((definition) => definition.availability === 'available');
   const examples = LEARNING_DEFINITIONS.filter((definition) => definition.availability === 'example');
-  assert.deepEqual(available.map((definition) => definition.id), AVAILABLE_IDS);
-  assert.deepEqual(examples.map((definition) => definition.id), EXAMPLE_IDS);
+  assert.deepEqual(available.map((definition) => definition.id).sort(), [...AVAILABLE_IDS].sort());
+  assert.deepEqual(examples.map((definition) => definition.id).sort(), [...EXAMPLE_IDS].sort());
+  assert.deepEqual(DEFAULT_DEFINITIONS, []);
   for (const definition of LEARNING_DEFINITIONS) {
     assert.deepEqual(validateDefinition(definition), [], `${definition.id} should be well formed`);
   }
@@ -50,7 +56,7 @@ test('a definition index looks up by id and ignores blanks', () => {
   assert.equal(index.get('nope'), null);
   assert.equal(index.has('community-workshop'), true);
   assert.equal(index.list().length, LEARNING_DEFINITIONS.length);
-  assert.equal(createDefinitionIndex().get('Breath').id, 'Breath');
+  assert.equal(createDefinitionIndex().get('Breath'), null);
 });
 
 test('only http(s) artifact links are accepted', () => {
@@ -144,16 +150,23 @@ test('start restrictions are enforced, not merely hidden', () => {
   );
 });
 
-test('required qualifications gate a start', () => {
+test('coordination is independent of start restrictions; restricted admission fails closed', () => {
+  const definition = { ...LEARNING_DEFINITION_BY_ID.Breath, coordination: 'organized' };
+  assert.equal(checkInstanceStart(definition), true, 'public start also works for guests');
+  assert.equal(checkInstanceStart(definition, { accountId: 'a1' }), true);
+  assert.throws(() => checkInstanceStart(definition, { accountId: 'a1', organizerId: 'a1', profile: defaultLearningProfile('a1') }), e => e.code === 'FORBIDDEN');
+  for (const accountId of [null, 'a1']) {
+    assert.throws(() => checkInstanceStart({ ...definition, access: 'restricted' }, { accountId }), e => e.code === 'FORBIDDEN');
+  }
+});
+
+test('qualification metadata does not gate a start while formal gating is deferred', () => {
   const gated = {
     ...LEARNING_DEFINITION_BY_ID.Breath,
     id: 'gated',
     restrictions: { start: 'public', qualificationIds: ['site-access'] },
   };
-  assert.throws(
-    () => checkInstanceStart(gated, { accountId: 'a1', profile: defaultLearningProfile('a1') }),
-    (error) => error.code === 'FORBIDDEN',
-  );
+  assert.equal(checkInstanceStart(gated, { accountId: 'a1', profile: defaultLearningProfile('a1') }), true);
   assert.equal(
     checkInstanceStart(gated, {
       accountId: 'a1',
@@ -195,7 +208,7 @@ test('instance transitions allow only the documented moves', () => {
 
 test('the completion method decides the first participation status', () => {
   assert.equal(completionStatusFor('self-report'), 'completed');
-  assert.equal(completionStatusFor('organizer'), 'completed');
+  assert.equal(completionStatusFor('organizer'), 'pending');
   assert.equal(completionStatusFor('evidence'), 'pending');
   assert.throws(() => completionStatusFor('guess'), LearningError);
 });

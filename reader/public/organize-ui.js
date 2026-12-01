@@ -1,700 +1,343 @@
-/**
- * organize-ui.js — the Organize page.
- *
- * A whole-page region beside the reader, built from the same ui-kit vocabulary
- * as the activity catalog. It is public: anyone may read it, and every example
- * template links to its public preview. What is *not* public is organizing
- * itself — creating and running instances, verifying completions — which needs
- * the educator/organizer account type. That type is self-selected for now;
- * vetting and qualification gates are deliberately deferred, and this page says
- * so once, plainly.
- *
- * `summarizeOrganizing` and `organizableDefinitions` are pure and importable
- * without a DOM. `createOrganizeUi` is the browser half: it reads and writes
- * through the `learning` store, renders with ui-kit helpers, and reports every
- * store error inline instead of throwing it out of `render`.
- */
+/** Public activity previews and an account-scoped organizer workspace. */
+import { createEvidenceViewer } from './evidence-ui.js';
 import {
-  ACCOUNT_TYPES,
-  INSTANCE_TRANSITIONS,
-  LearningError,
-  SELF_SELECTABLE_ROLES,
-  canOrganize,
-  createDefinitionIndex,
-  defaultLearningProfile,
+  INSTANCE_TRANSITIONS, LearningError, canOrganize, createDefinitionIndex, normalizeArtifactUrl,
 } from './learning-model.js';
 import {
-  badge,
-  button,
-  caption,
-  checkbox,
-  el,
-  facts,
-  field,
-  formatDate,
-  pageTitle,
-  section,
-  showEmpty,
+  badge, button, caption, checkbox, el, facts, field, formatDateTime, pageTitle, section, showEmpty,
 } from './ui-kit.js';
 
-const LEDE = 'This page manages the activity instances you run. Participants meet activities through '
-  + 'Activities, and organizing an instance needs the educator/organizer account type.';
-
-const ACCOUNT_TYPE_LABELS = Object.freeze({
-  learner: 'Learner',
-  'educator-organizer': 'Educator / organizer',
-});
-
-const STATE_LABELS = Object.freeze({
-  planned: 'Planned',
-  active: 'Active',
-  completed: 'Completed',
-  cancelled: 'Cancelled',
-});
-
-const STATUS_LABELS = Object.freeze({
-  completed: 'Completed',
-  pending: 'Awaiting verification',
-  verified: 'Verified',
-  changes_requested: 'Changes requested',
-});
-
-/** Deterministic, locale-independent ordering by title, then id. */
-function compareByTitle(a, b) {
-  const left = String(a?.title ?? '');
-  const right = String(b?.title ?? '');
-  if (left < right) return -1;
-  if (left > right) return 1;
-  const leftId = String(a?.id ?? '');
-  const rightId = String(b?.id ?? '');
-  if (leftId < rightId) return -1;
-  if (leftId > rightId) return 1;
-  return 0;
-}
-
-/** A short, human label for an account id. */
-function accountLabel(id) {
-  return id === null || id === undefined || id === '' ? 'Unnamed account' : String(id);
-}
-
-function errorLine(message = '') {
-  const node = el('p', 'page-error', message);
+const STATES = { planned: 'Planned', active: 'Active', completed: 'Completed', cancelled: 'Cancelled' };
+const STATUSES = { completed: 'Self-reported completion', pending: 'Awaiting verification', verified: 'Verified participation', changes_requested: 'Changes requested' };
+const compare = (a, b) => String(a.title ?? '').localeCompare(String(b.title ?? ''), 'en') || String(a.id).localeCompare(String(b.id), 'en');
+const messageFor = (error) => error instanceof LearningError ? error.message : 'That action could not be completed.';
+function errorLine(text = '') {
+  const node = el('p', 'page-error', text);
   node.setAttribute('role', 'alert');
   return node;
 }
-
-/** Only a LearningError's own message is shown; anything else is generic. */
-function messageFor(error) {
-  if (error instanceof LearningError && error.message) return error.message;
-  return 'That action could not be completed.';
+function statusBadge(value, labels) {
+  return badge(labels[value] ?? value, `activity-status activity-status-${value}`);
 }
-
-function stateBadge(state) {
-  const known = Object.hasOwn(STATE_LABELS, state);
-  const modifier = known ? `activity-status activity-status-${state}` : 'activity-status';
-  return badge(known ? STATE_LABELS[state] : String(state ?? 'Unknown'), modifier);
+function localDate(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 }
+function plannedAt(value) { return value ? new Date(value).toISOString() : null; }
 
-function statusBadge(status) {
-  const known = Object.hasOwn(STATUS_LABELS, status);
-  const modifier = known ? `activity-status activity-status-${status}` : 'activity-status';
-  return badge(known ? STATUS_LABELS[status] : String(status ?? 'Unknown'), modifier);
-}
-
-/* ------------------------------------------------------------------ pure --- */
-
-/**
- * Count what the workspace currently holds. `byState` breaks down the four
- * instance states; `pendingVerification` counts participations awaiting a
- * decision; `participants` is the number of distinct accounts named by the
- * participations; `organizedCount` is the number of instances in the list.
- */
 export function summarizeOrganizing(instances = [], participations = []) {
-  const instanceList = (Array.isArray(instances) ? instances : []).filter((entry) => entry && typeof entry === 'object');
-  const participationList = (Array.isArray(participations) ? participations : [])
-    .filter((entry) => entry && typeof entry === 'object');
-
+  const list = (Array.isArray(instances) ? instances : []).filter(x => x && typeof x === 'object');
+  const records = (Array.isArray(participations) ? participations : []).filter(x => x && typeof x === 'object');
   const byState = { planned: 0, active: 0, completed: 0, cancelled: 0 };
-  for (const instance of instanceList) {
-    if (Object.hasOwn(byState, instance.state)) byState[instance.state] += 1;
-  }
-
-  let pendingVerification = 0;
-  const accounts = new Set();
-  for (const record of participationList) {
-    if (record.status === 'pending') pendingVerification += 1;
-    if (record.accountId !== null && record.accountId !== undefined) accounts.add(record.accountId);
-  }
-
+  for (const instance of list) if (Object.hasOwn(byState, instance.state)) byState[instance.state] += 1;
   return {
     byState,
-    pendingVerification,
-    participants: accounts.size,
-    organizedCount: instanceList.length,
+    pendingVerification: records.filter(x => x.status === 'pending').length,
+    participants: new Set(records.map(x => x.accountId).filter(x => x !== null && x !== undefined)).size,
+    organizedCount: list.length,
   };
 }
 
-/**
- * The definitions an instance can be organized from: available, not an example,
- * and either coordinated (`organized`) or naturally run as a session or event.
- * The input list is never mutated, and the result is ordered by title.
- */
+/** Coordination, participation and lifecycle are independent axes. */
 export function organizableDefinitions(definitions = []) {
-  const list = Array.isArray(definitions) ? definitions : [];
-  return list
-    .filter((definition) => definition && typeof definition === 'object')
-    .filter((definition) => definition.availability === 'available')
-    .filter((definition) => (
-      definition.coordination === 'organized'
-      || definition.lifecycle === 'event'
-      || definition.lifecycle === 'session'
-    ))
-    .sort(compareByTitle);
+  return (Array.isArray(definitions) ? definitions : [])
+    .filter(x => x && typeof x === 'object' && x.availability === 'available').sort(compare);
 }
 
-/* ------------------------------------------------------------------- ui --- */
-
-/**
- * Build the Organize region. Every option is a function so the caller owns the
- * session and the routing:
- *
- *   learning    the store (see learning-store.js)
- *   definitions the published catalog (bootstrap.activities)
- *   accountId   the signed-in account id, or null for a guest
- *   account     the signed-in account object, for display only
- *   announce    a polite status announcement
- *   openView    navigate to another region, e.g. openView('activities', { activity })
- *   onChange    the session/profile changed; the caller may re-sync
- */
 export function createOrganizeUi({
-  learning,
-  definitions = [],
-  accountId = () => null,
-  account = () => null,
-  announce = () => {},
-  openView = () => {},
-  onChange = () => {},
+  learning, definitions = [], accountId = () => null, announce = () => {}, openView = () => {},
 } = {}) {
   const index = createDefinitionIndex(definitions);
-  const templates = (Array.isArray(definitions) ? definitions : [])
-    .filter((definition) => definition && typeof definition === 'object' && definition.availability === 'example')
-    .sort(compareByTitle);
-  const organizable = organizableDefinitions(definitions);
-
+  const available = organizableDefinitions(definitions);
+  const examples = (Array.isArray(definitions) ? definitions : []).filter(x => x?.availability === 'example').sort(compare);
   let host = null;
   let current = {};
+  let generation = 0;
+  let evidenceViewer;
 
-  /** Read the profile, falling back to a default rather than throwing. */
-  async function readProfile() {
-    try {
-      const profile = await learning.getProfile(accountId());
-      return { profile: profile ?? defaultLearningProfile(accountId() ?? null), profileError: null };
-    } catch (error) {
-      return { profile: defaultLearningProfile(accountId() ?? null), profileError: error };
-    }
+  function preview(definitionId, label = 'Preview and resources') {
+    const action = button(label, 'page-button-secondary');
+    action.addEventListener('click', () => openView('activities', { activity: definitionId }));
+    return action;
   }
 
-  function buildAccountPanel(profile, profileError) {
-    const panel = section('Account type and roles', 'organize-panel');
-    if (profileError) panel.append(errorLine(messageFor(profileError)));
-
-    if (!accountId()) {
-      panel.append(caption('Guest organizing is not offered. Sign in to choose an account type and roles.'));
-      const actions = el('div', 'page-actions');
-      const go = button('Go to account');
-      go.addEventListener('click', () => openView('account'));
-      actions.append(go);
-      panel.append(actions);
-    } else {
-      const who = account();
-      panel.append(facts([
-        ['Signed in as', who?.displayName || who?.email || accountLabel(accountId())],
-        ['Account type', ACCOUNT_TYPE_LABELS[profile.accountType] ?? profile.accountType],
-        ['Roles', profile.roles?.length ? profile.roles.join(', ') : 'None selected'],
-      ]));
-
-      const typeField = el('div', 'page-field');
-      const typeLabel = el('label', 'page-label', 'Account type');
-      typeLabel.htmlFor = 'organize-account-type';
-      const typeSelect = el('select', 'page-control');
-      typeSelect.id = 'organize-account-type';
-      for (const value of ACCOUNT_TYPES) {
-        const option = el('option', '', ACCOUNT_TYPE_LABELS[value] ?? value);
-        option.value = value;
-        if (value === profile.accountType) option.selected = true;
-        typeSelect.append(option);
-      }
-      typeField.append(typeLabel, typeSelect);
-      panel.append(typeField);
-
-      panel.append(el('p', 'page-label', 'Roles'));
-      const rolesRow = el('div', 'page-actions');
-      for (const role of SELF_SELECTABLE_ROLES) {
-        const box = checkbox({
-          id: `organize-role-${role}`,
-          label: role,
-          checked: (profile.roles ?? []).includes(role),
-        });
-        box.control.value = role;
-        rolesRow.append(box.wrap);
-      }
-      panel.append(rolesRow);
-
-      const errorNode = errorLine();
-      const actions = el('div', 'page-actions');
-      const save = button('Save account type and roles');
-      save.addEventListener('click', async () => {
-        errorNode.textContent = '';
-        const roles = [...rolesRow.querySelectorAll('input[type="checkbox"]')]
-          .filter((box) => box.checked)
-          .map((box) => box.value);
-        try {
-          await learning.saveProfile(accountId(), { accountType: typeSelect.value, roles });
-          announce('Account type and roles saved.');
-          onChange();
-          await refresh();
-        } catch (error) {
-          errorNode.textContent = messageFor(error);
-        }
-      });
-      actions.append(save);
-      panel.append(errorNode, actions);
-    }
-
-    panel.append(caption('Admin and reviewer roles are reserved and cannot be selected here. '
-      + 'Organizer vetting and qualification gates are deferred.'));
-    return panel;
-  }
-
-  function buildPossibilitiesPanel() {
-    const panel = section('With the educator/organizer account type', 'organize-panel');
-    const list = el('ul');
-    for (const line of [
-      'You can plan and run activity instances.',
-      'You can see who has joined each instance.',
-      'You can record the requirements an activity carries.',
-      'You can verify each participant’s completion.',
-    ]) {
-      list.append(el('li', '', line));
-    }
-    panel.append(list);
-    return panel;
-  }
-
-  function buildTemplatesPanel() {
-    const panel = section('Templates and examples', 'organize-panel');
-    const list = el('div', 'organize-templates');
-    if (!templates.length) {
-      showEmpty(list, 'No example templates are published in this catalog.');
-    } else {
-      for (const definition of templates) {
-        const row = el('div', 'organize-row');
-        row.append(el('h3', 'organize-row-title', definition.title));
-        row.append(el('p', 'organize-row-meta', 'A template that cannot be started or organized.'));
-        const actions = el('div', 'organize-actions');
-        const preview = button('Preview', 'page-button-secondary');
-        preview.addEventListener('click', () => openView('activities', { activity: definition.id }));
-        actions.append(preview);
-        row.append(actions);
-        list.append(row);
+  function requirements(definition, editable = false, acknowledged = []) {
+    const wrap = el('div', 'organize-requirements');
+    const controls = [];
+    for (const [position, entry] of (definition?.requirements ?? []).entries()) {
+      const key = entry.key ?? entry.text;
+      if (editable && entry.kind === 'requirement') {
+        const box = checkbox({ id: `organize-acknowledge-${position}`, label: `Required: ${entry.text}` });
+        box.control.required = true;
+        controls.push({ key, control: box.control });
+        wrap.append(box.wrap);
+      } else {
+        const label = entry.kind === 'requirement' ? 'Required' : entry.kind === 'warning' ? 'Warning' : 'Recommendation';
+        wrap.append(caption(`${label}: ${entry.text}${entry.kind === 'requirement' && acknowledged.includes(key) ? ' — acknowledged' : ''}`));
       }
     }
-    panel.append(list);
-    return panel;
+    return { wrap, controls };
   }
 
-  function buildCreatePanel() {
+  function instanceFields(instance = {}) {
+    return {
+      title: field({ id: 'organize-instance-title', label: 'Title', value: instance.title ?? '', hint: 'Defaults to the activity title.' }),
+      date: field({ id: 'organize-instance-planned', label: 'Planned date and time', type: 'datetime-local', value: localDate(instance.plannedAt) }),
+      notes: field({ id: 'organize-instance-notes', label: 'Notes', rows: 3, value: instance.notes ?? '' }),
+    };
+  }
+  const readFields = (fields) => ({ title: fields.title.value.trim(), plannedAt: plannedAt(fields.date.value), notes: fields.notes.value.trim() });
+
+  /** One submit path, locked synchronously; detached/account-stale forms cannot write. */
+  function submitForm(form, label, id, token, action) {
+    const error = errorLine();
+    const save = button(label);
+    save.type = 'submit';
+    let busy = false;
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (busy || generation !== token || accountId() !== id) return;
+      busy = true;
+      save.disabled = true;
+      error.textContent = '';
+      try { await action(); }
+      catch (failure) { if (generation === token && accountId() === id) error.textContent = messageFor(failure); }
+      finally { busy = false; save.disabled = false; }
+    });
+    form.append(error, save);
+  }
+
+  function createPanel(id, token) {
     const panel = section('Create an instance', 'organize-panel');
-    if (!organizable.length) {
-      const empty = el('div', 'organize-empty');
-      showEmpty(empty, 'No published activity can be organized yet.');
-      panel.append(empty);
-      return panel;
-    }
-
+    if (!available.length) { showEmpty(panel, 'No available activities are published yet.'); return panel; }
     const form = el('form', 'organize-form');
-
-    const definitionField = el('div', 'page-field');
-    const definitionLabel = el('label', 'page-label', 'Activity');
-    definitionLabel.htmlFor = 'organize-definition';
-    const definitionSelect = el('select', 'page-control');
-    definitionSelect.id = 'organize-definition';
-    for (const definition of organizable) {
+    const label = el('label', 'page-label', 'Activity');
+    label.htmlFor = 'organize-definition';
+    const select = el('select', 'page-control');
+    select.id = 'organize-definition';
+    for (const definition of available) {
       const option = el('option', '', definition.title);
       option.value = definition.id;
-      definitionSelect.append(option);
+      select.append(option);
     }
-    definitionField.append(definitionLabel, definitionSelect);
-
-    const titleField = field({
-      id: 'organize-instance-title',
-      label: 'Title',
-      hint: 'Optional; the activity title is used when this is empty.',
-    });
-    const plannedField = field({
-      id: 'organize-instance-planned',
-      label: 'Planned date',
-      type: 'date',
-      hint: 'Optional.',
-    });
-
-    const stateField = el('div', 'page-field');
-    const stateLabel = el('label', 'page-label', 'Starting state');
-    stateLabel.htmlFor = 'organize-instance-state';
-    const stateSelect = el('select', 'page-control');
-    stateSelect.id = 'organize-instance-state';
-    for (const value of ['planned', 'active']) {
-      const option = el('option', '', value === 'active' ? 'Active' : 'Planned');
-      option.value = value;
-      if (value === 'planned') option.selected = true;
-      stateSelect.append(option);
+    const fields = instanceFields();
+    const detail = el('div');
+    let acknowledgements = [];
+    function sync() {
+      const definition = index.get(select.value);
+      const required = requirements(definition, true);
+      acknowledgements = required.controls;
+      detail.replaceChildren(caption(definition?.summary ?? ''), preview(select.value), required.wrap);
     }
-    stateField.append(stateLabel, stateSelect);
-
-    const notesField = field({ id: 'organize-instance-notes', label: 'Notes', rows: 3, hint: 'Optional.' });
-
-    const requirementWrap = el('div');
-    const syncRequirements = () => {
-      requirementWrap.replaceChildren();
-      const definition = index.get(definitionSelect.value);
-      const required = (definition?.requirements ?? []).filter((entry) => entry?.kind === 'requirement');
-      if (!required.length) return;
-      requirementWrap.append(caption('Acknowledge before creating:'));
-      required.forEach((requirement, position) => {
-        const key = requirement.key ?? requirement.text;
-        const box = checkbox({ id: `organize-acknowledge-${position}`, label: requirement.text ?? key });
-        box.control.value = key;
-        requirementWrap.append(box.wrap);
+    select.addEventListener('change', sync);
+    sync();
+    form.append(label, select, detail, ...Object.values(fields).map(x => x.wrap));
+    submitForm(form, 'Create instance', id, token, async () => {
+      if (acknowledgements.some(x => !x.control.checked)) throw new LearningError('Acknowledge each requirement before creating.');
+      const values = readFields(fields);
+      const instance = await learning.createInstance({
+        definitionId: select.value, accountId: id, organizerId: id, ...values,
+        title: values.title || undefined, state: 'planned',
+        acknowledgedRequirements: acknowledgements.filter(x => x.control.checked).map(x => x.key),
       });
-    };
-    definitionSelect.addEventListener('change', syncRequirements);
-    syncRequirements();
-
-    const errorNode = errorLine();
-    const actions = el('div', 'page-actions');
-    const submit = button('Create instance');
-    const create = async () => {
-      errorNode.textContent = '';
-      const definition = index.get(definitionSelect.value);
-      if (!definition) {
-        errorNode.textContent = 'Choose an activity.';
-        return;
-      }
-      const required = (definition.requirements ?? []).filter((entry) => entry?.kind === 'requirement');
-      const acknowledged = new Set([...requirementWrap.querySelectorAll('input[type="checkbox"]')]
-        .filter((box) => box.checked)
-        .map((box) => box.value));
-      for (const requirement of required) {
-        const key = requirement.key ?? requirement.text;
-        if (!acknowledged.has(key)) {
-          errorNode.textContent = `Acknowledge before creating: ${requirement.text ?? key}`;
-          return;
-        }
-      }
-      try {
-        const instance = await learning.createInstance({
-          definitionId: definition.id,
-          accountId: accountId(),
-          organizerId: accountId(),
-          title: titleField.value.trim() || undefined,
-          state: stateSelect.value === 'active' ? 'active' : 'planned',
-          plannedAt: plannedField.value || null,
-          notes: notesField.value.trim(),
-          acknowledgedRequirements: [...acknowledged],
-        });
-        announce('Instance created.');
-        if (instance?.id) openView('organize', { instance: instance.id });
-      } catch (error) {
-        errorNode.textContent = messageFor(error);
-      }
-    };
-    submit.addEventListener('click', create);
-    form.addEventListener('submit', (event) => {
-      event.preventDefault();
-      create();
+      if (generation !== token || accountId() !== id) return;
+      announce('Instance created.');
+      current = { instance: instance.id };
+      await refresh();
+      if (accountId() === id) openView('organize', { instance: instance.id });
     });
-    actions.append(submit);
-
-    form.append(
-      definitionField,
-      titleField.wrap,
-      plannedField.wrap,
-      stateField,
-      notesField.wrap,
-      requirementWrap,
-      errorNode,
-      actions,
-    );
     panel.append(form);
     return panel;
   }
 
-  function transitionLabel(state) {
-    if (state === 'active') return 'Start';
-    if (state === 'completed') return 'Mark completed';
-    if (state === 'cancelled') return 'Cancel';
-    return `Mark ${state}`;
-  }
-
-  function transitionMessage(state) {
-    if (state === 'active') return 'Instance started.';
-    if (state === 'completed') return 'Instance completed.';
-    if (state === 'cancelled') return 'Instance cancelled.';
-    return `Instance marked ${state}.`;
-  }
-
-  async function runTransition(instance, state, errorNode) {
-    errorNode.textContent = '';
-    try {
-      await learning.updateInstance(instance.id, { state }, { accountId: accountId() });
-      announce(transitionMessage(state));
+  function transitions(instance, id, token) {
+    const form = el('form', 'organize-actions');
+    const label = el('label', 'page-label', 'Change state');
+    label.htmlFor = `organize-state-${instance.id}`;
+    const select = el('select', 'page-control');
+    select.id = label.htmlFor;
+    for (const state of INSTANCE_TRANSITIONS[instance.state] ?? []) {
+      const option = el('option', '', STATES[state]);
+      option.value = state;
+      select.append(option);
+    }
+    if (!select.children.length) return form;
+    form.append(label, select);
+    submitForm(form, 'Update state', id, token, async () => {
+      await learning.updateInstance(instance.id, { state: select.value }, { accountId: id });
+      if (accountId() !== id || generation !== token) return;
+      announce('Instance state updated.');
       await refresh();
-    } catch (error) {
-      errorNode.textContent = messageFor(error);
-    }
-  }
-
-  function buildInstanceRow(instance, records) {
-    const row = el('div', 'organize-row');
-    const definition = index.get(instance.definitionId);
-    row.append(el('h3', 'organize-row-title', instance.title || definition?.title || instance.definitionId));
-
-    const meta = el('div', 'organize-row-meta');
-    const participantCount = Array.isArray(instance.participantIds) ? instance.participantIds.length : 0;
-    const pending = records.filter((record) => record.status === 'pending').length;
-    meta.append(stateBadge(instance.state));
-    meta.append(el('span', '', [
-      definition ? `Activity: ${definition.title}` : 'Activity unavailable',
-      `Planned: ${formatDate(instance.plannedAt) || 'Not set'}`,
-      `Participants: ${participantCount}`,
-      `Awaiting verification: ${pending}`,
-    ].join(' · ')));
-    row.append(meta);
-
-    const errorNode = errorLine();
-    const actions = el('div', 'organize-actions');
-    const open = button('Open');
-    open.addEventListener('click', () => openView('organize', { instance: instance.id }));
-    actions.append(open);
-    for (const next of INSTANCE_TRANSITIONS[instance.state] ?? []) {
-      const action = button(transitionLabel(next), 'page-button-secondary');
-      action.addEventListener('click', () => runTransition(instance, next, errorNode));
-      actions.append(action);
-    }
-    row.append(actions, errorNode);
-    return row;
-  }
-
-  async function buildInstancesPanel() {
-    const panel = section('Instances you organize', 'organize-panel');
-    const list = el('div', 'organize-list');
-
-    let instances;
-    try {
-      instances = await learning.listInstances({ accountId: accountId(), organizing: true });
-    } catch (error) {
-      panel.append(errorLine(messageFor(error)), list);
-      return panel;
-    }
-
-    const records = Array.isArray(instances) ? instances : [];
-    if (!records.length) {
-      showEmpty(list, 'You have not created an instance yet.');
-      panel.append(list);
-      return panel;
-    }
-
-    const participationByInstance = new Map();
-    let firstError = null;
-    for (const instance of records) {
-      try {
-        const recordsForInstance = await learning.listParticipations({
-          accountId: accountId(),
-          instanceId: instance.id,
-        });
-        participationByInstance.set(instance.id, Array.isArray(recordsForInstance) ? recordsForInstance : []);
-      } catch (error) {
-        participationByInstance.set(instance.id, []);
-        firstError = firstError ?? error;
-      }
-    }
-    for (const instance of records) {
-      list.append(buildInstanceRow(instance, participationByInstance.get(instance.id) ?? []));
-    }
-    if (firstError) panel.append(errorLine(messageFor(firstError)));
-    panel.append(list);
-    return panel;
-  }
-
-  function buildVerification(record) {
-    const form = el('div', 'organize-verification');
-    const safeId = String(record.id ?? 'participation').replace(/[^a-zA-Z0-9_-]/g, '-');
-    const feedback = field({
-      id: `organize-feedback-${safeId}`,
-      label: 'Feedback',
-      rows: 3,
-      hint: 'Required when requesting changes.',
     });
-    const errorNode = errorLine();
-    const actions = el('div', 'page-actions');
-
-    const decide = async (status) => {
-      errorNode.textContent = '';
-      const text = feedback.value.trim();
-      if (status === 'changes_requested' && !text) {
-        errorNode.textContent = 'Add feedback before requesting changes.';
-        return;
-      }
-      try {
-        await learning.verifyParticipation(record.id, { accountId: accountId(), status, feedback: text });
-        announce(status === 'verified' ? 'Completion verified.' : 'Changes requested.');
-        await refresh();
-      } catch (error) {
-        errorNode.textContent = messageFor(error);
-      }
-    };
-
-    const verify = button('Verify');
-    verify.addEventListener('click', () => decide('verified'));
-    const request = button('Request changes', 'page-button-secondary');
-    request.addEventListener('click', () => decide('changes_requested'));
-    actions.append(verify, request);
-    form.append(feedback.wrap, actions, errorNode);
     return form;
   }
 
-  function buildParticipation(record) {
-    const block = el('div');
-    block.append(statusBadge(record.status));
-    if (record.reflection) block.append(el('p', 'page-caption', record.reflection));
-    if (record.status === 'pending' || record.status === 'completed') block.append(buildVerification(record));
+  function participation(record, id, token) {
+    const block = el('div', 'organize-verification');
+    block.append(statusBadge(record.status, STATUSES));
+    if (record.reflection) block.append(caption(record.reflection));
+    if (record.artifactUrl) {
+      try {
+        const link = el('a', 'page-link', 'View artifact / evidence');
+        link.href = normalizeArtifactUrl(record.artifactUrl);
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        block.append(link);
+      } catch { block.append(caption('Artifact link unavailable.')); }
+    }
+    if (record.submissionId) block.append(evidenceViewer.buttonFor(record));
+    if (record.feedback) block.append(caption(`Feedback: ${record.feedback}`));
+    if (record.accountId === id || !['pending', 'completed'].includes(record.status)) return block;
+    const form = el('form');
+    const feedback = field({ id: `organize-feedback-${record.id}`, label: 'Feedback', rows: 3, hint: 'Required when requesting changes.' });
+    const decision = el('select', 'page-control');
+    decision.setAttribute('aria-label', 'Verification decision');
+    for (const [value, text] of [['verified', 'Verify participation'], ['changes_requested', 'Request changes']]) {
+      const option = el('option', '', text);
+      option.value = value;
+      decision.append(option);
+    }
+    form.append(feedback.wrap, decision);
+    submitForm(form, 'Save decision', id, token, async () => {
+      if (decision.value === 'changes_requested' && !feedback.value.trim()) throw new LearningError('Add feedback before requesting changes.');
+      await learning.verifyParticipation(record.id, { accountId: id, status: decision.value, feedback: feedback.value.trim() });
+      if (accountId() !== id || generation !== token) return;
+      announce('Verification decision saved.');
+      await refresh();
+    });
+    block.append(form);
     return block;
   }
 
-  function buildParticipants(participations) {
-    const wrap = el('div', 'organize-participants');
-    if (!participations.length) {
-      showEmpty(wrap, 'No participant has recorded a completion yet.');
-      return wrap;
-    }
-    const groups = new Map();
-    for (const record of participations) {
-      const key = record.accountId ?? 'Unknown account';
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(record);
-    }
-    for (const [id, records] of groups) {
-      const block = el('div', 'organize-participant');
-      block.append(el('h4', 'organize-row-title', id === accountId() ? 'You' : accountLabel(id)));
-      for (const record of records) block.append(buildParticipation(record));
-      wrap.append(block);
-    }
-    return wrap;
-  }
-
-  async function buildDetailPanel(instanceId) {
-    const panel = section('Instance detail', 'organize-panel');
-
-    const back = el('div', 'page-actions');
-    const backButton = button('Back to instances', 'page-button-secondary');
-    backButton.addEventListener('click', () => openView('organize'));
-    back.append(backButton);
+  async function detailPanel(instanceId, id, token) {
+    const panel = section('Instance workspace', 'organize-panel');
+    const back = button('Back to instances', 'page-button-secondary');
+    back.addEventListener('click', () => openView('organize'));
     panel.append(back);
-
-    let instance;
-    try {
-      instance = await learning.getInstance(instanceId, { accountId: accountId() });
-    } catch (error) {
-      panel.append(errorLine(messageFor(error)));
+    const instance = await learning.getInstance(instanceId, { accountId: id });
+    // Never render roster, notes or evidence for an unrelated instance, even if staff can read it.
+    if (!instance || instance.organizerId !== id) {
+      panel.append(caption('This instance is not in your organizer workspace.'));
       return panel;
     }
-    if (!instance) {
-      const empty = el('div', 'organize-empty');
-      showEmpty(empty, 'That instance could not be found.');
-      panel.append(empty);
-      return panel;
-    }
-
     const definition = index.get(instance.definitionId);
-    const header = el('div', 'organize-row');
-    header.append(el('h3', 'organize-row-title', instance.title || definition?.title || instance.definitionId));
-    const meta = el('div', 'organize-row-meta');
-    meta.append(stateBadge(instance.state));
-    header.append(meta);
-    const actions = el('div', 'organize-actions');
-    const openActivity = button('View activity', 'page-button-secondary');
-    openActivity.addEventListener('click', () => openView('activities', { activity: instance.definitionId }));
-    actions.append(openActivity);
-    header.append(actions);
-    panel.append(header);
+    panel.append(el('h3', 'organize-row-title', instance.title), statusBadge(instance.state, STATES), preview(instance.definitionId));
+    panel.append(requirements(definition, false, instance.acknowledgedRequirements).wrap);
+    const edit = el('form', 'organize-form');
+    const fields = instanceFields(instance);
+    edit.append(...Object.values(fields).map(x => x.wrap));
+    submitForm(edit, 'Save instance', id, token, async () => {
+      await learning.updateInstance(instance.id, readFields(fields), { accountId: id });
+      if (accountId() !== id || generation !== token) return;
+      announce('Instance saved.');
+      await refresh();
+    });
+    panel.append(edit, transitions(instance, id, token));
+    panel.append(caption('Instance state does not award credentials. Participants submit their own completion in Activities.'));
 
-    const participantCount = Array.isArray(instance.participantIds) ? instance.participantIds.length : 0;
-    panel.append(facts([
-      ['Planned date', formatDate(instance.plannedAt)],
-      ['Owner', instance.ownerId === accountId() ? 'You' : accountLabel(instance.ownerId)],
-      ['Participants', participantCount],
-    ]));
-
-    let participations;
-    try {
-      participations = await learning.listParticipations({
-        instanceId: instance.id,
-        accountId: accountId(),
-      });
-    } catch (error) {
-      panel.append(errorLine(messageFor(error)));
-      participations = [];
+    const invitation = field({ id: 'organize-invitation', label: 'Participant invitation URL' });
+    invitation.control.readOnly = true;
+    invitation.control.value = new URL(`./?view=activities&instance=${encodeURIComponent(instance.id)}`, document.baseURI).href;
+    const copy = button('Copy invitation', 'page-button-secondary');
+    const copyStatus = caption('');
+    copyStatus.setAttribute('role', 'status');
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(invitation.value); copyStatus.textContent = 'Invitation copied.'; }
+      catch { invitation.control.focus(); invitation.control.select(); copyStatus.textContent = 'Select and copy the invitation URL.'; }
+    });
+    panel.append(invitation.wrap, copy, copyStatus);
+    const records = await learning.listParticipations({ instanceId: instance.id, accountId: id });
+    const roster = section('Participants', 'organize-participants');
+    const ids = [...new Set(instance.participantIds ?? [])];
+    if (!ids.length) showEmpty(roster, 'No participants have joined yet.');
+    for (const participantId of ids) {
+      const row = el('div', 'organize-participant');
+      row.append(el('h4', 'organize-row-title', participantId === id ? 'You' : participantId));
+      const own = records.filter(record => record.accountId === participantId);
+      if (!own.length) row.append(caption('Joined · No completion submitted'));
+      for (const record of own) row.append(participation(record, id, token));
+      roster.append(row);
     }
-    panel.append(buildParticipants(Array.isArray(participations) ? participations : []));
+    panel.append(roster);
     return panel;
   }
 
-  async function buildPage(options) {
-    const page = el('div', 'organize-page');
-    page.append(pageTitle('Organize'));
-    page.append(el('p', 'organize-lede', LEDE));
-
-    const { profile, profileError } = await readProfile();
-    const mayOrganize = canOrganize(profile);
-
-    page.append(buildAccountPanel(profile, profileError));
-    if (!mayOrganize) page.append(buildPossibilitiesPanel());
-    page.append(buildTemplatesPanel());
-    if (mayOrganize) {
-      page.append(buildCreatePanel());
-      page.append(await buildInstancesPanel());
-      if (options.instance) page.append(await buildDetailPanel(options.instance));
+  function catalogPanel() {
+    const panel = section('Activities and templates', 'organize-panel');
+    for (const definition of [...available, ...examples]) {
+      const row = el('div', 'organize-row');
+      row.append(el('h3', 'organize-row-title', definition.title));
+      row.append(caption(definition.availability === 'example' ? 'Read-only example' : definition.summary));
+      row.append(preview(definition.id));
+      panel.append(row);
     }
+    if (!available.length && !examples.length) showEmpty(panel, 'No activities are published yet.');
+    return panel;
+  }
+
+  async function buildPage(options, id, token) {
+    const page = el('div', 'organize-page');
+    page.append(pageTitle('Organize'), caption('Plan activity instances, manage participants and review their completion. Keep learning through Learn and Activities.'));
+    const profile = id ? await learning.getProfile(id) : null;
+    const staff = id && typeof learning.isStaff === 'function' && await learning.isStaff(id);
+    if (staff && !options.instance) {
+      const queue = section('Participation awaiting review', 'organize-panel organize-review-queue');
+      const records = await learning.listReviewQueue({ accountId: id });
+      if (!records.length) queue.append(caption('No participation is awaiting review.'));
+      for (const record of records) {
+        const row = el('div', 'organize-participant');
+        row.append(el('h3', 'organize-row-title', index.get(record.definitionId)?.title ?? record.definitionId));
+        row.append(caption(`Participant: ${record.accountId}`), preview(record.definitionId), participation(record, id, token));
+        queue.append(row);
+      }
+      page.append(queue);
+    }
+    if (!id || !canOrganize(profile)) {
+      const panel = section('Your organizer workspace', 'organize-panel');
+      panel.append(caption(id ? 'Choose educator / organizer or an organizing role in Me to create instances. Any available activity can be organized.' : 'Sign in through Me and choose an organizing role to create instances. Explore public activities and read-only templates below.'));
+      const me = button('Go to Me');
+      me.addEventListener('click', () => openView('account'));
+      panel.append(me);
+      page.append(panel, catalogPanel());
+      return page;
+    }
+    if (options.instance) { page.append(await detailPanel(options.instance, id, token)); return page; }
+    const panel = section('Instances you organize', 'organize-panel');
+    const instances = await learning.listInstances({ accountId: id, organizing: true });
+    if (!instances.length) showEmpty(panel, 'No organized instances yet. Create one below.');
+    for (const instance of instances) {
+      const row = el('div', 'organize-row');
+      row.append(el('h3', 'organize-row-title', instance.title), statusBadge(instance.state, STATES));
+      row.append(facts([['Planned', formatDateTime(instance.plannedAt) || 'Not set'], ['Participants', instance.participantIds?.length ?? 0]]));
+      const open = button('Open workspace');
+      open.addEventListener('click', () => openView('organize', { instance: instance.id }));
+      row.append(open);
+      panel.append(row);
+    }
+    page.append(panel, createPanel(id, token), catalogPanel());
     return page;
   }
 
   async function render(container, options = {}) {
     if (!container) return;
     host = container;
-    current = options ?? {};
-
+    current = { ...options };
+    const token = ++generation;
+    const id = accountId();
+    evidenceViewer?.release();
+    evidenceViewer = createEvidenceViewer({ learning, accountId: id, isCurrent: () => generation === token && accountId() === id });
+    // Remove prior account content while the next account is loading.
+    container.replaceChildren();
     let page;
-    try {
-      page = await buildPage(current);
-    } catch (error) {
-      page = el('div', 'organize-page');
-      page.append(pageTitle('Organize'), errorLine(messageFor(error)));
-    }
-
+    try { page = await buildPage(current, id, token); }
+    catch (error) { page = el('div', 'organize-page'); page.append(pageTitle('Organize'), errorLine(messageFor(error))); }
+    if (generation !== token || accountId() !== id || host !== container) return;
     container.replaceChildren(page);
-    const heading = page.querySelector('.page-title');
-    if (heading && typeof heading.focus === 'function') heading.focus();
+    // The route owner chooses focus; refreshing a form must not jump the page.
   }
-
-  async function refresh() {
-    if (!host) return;
-    await render(host, current);
-  }
-
-  function destroy() {
-    if (host) host.replaceChildren();
-    host = null;
-  }
-
+  async function refresh() { if (host) await render(host, current); }
+  function destroy() { generation += 1; evidenceViewer?.release(); host?.replaceChildren(); host = null; }
   return { render, refresh, destroy };
 }

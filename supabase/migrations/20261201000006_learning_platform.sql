@@ -1,904 +1,312 @@
--- 20261201000006_learning_platform.sql
--- The persistent learning platform: profiles, qualifications, instances,
--- participants and participation records, with the functions that enforce the
--- rules Postgres can see.
---
--- Additive and re-runnable. Nothing here changes the participation demo's own
--- tables. Run it after the earlier migrations; it depends on `public.profiles`,
--- `public.submissions` and `public.is_staff()`.
---
--- What the database enforces, not just the browser:
---   * a definition marked "example" can never be started or organized;
---   * only an educator-organizer account may organize, and only for itself;
---   * admin and reviewer roles can never be self-granted;
---   * instance state moves only along the documented transitions;
---   * one participant's completion never completes the instance for everyone;
---   * only the organizer or staff may verify a completion.
-
--- ------------------------------------------------------- definition registry ---
--- The published definitions are static objects in the reader. This table holds
--- only the one fact the server must know to refuse an example: its availability.
--- It is seeded here and otherwise managed by the service role.
-
-create table if not exists public.learning_definitions (
+-- Unapplied learning schema. The published Markdown catalog is authoritative.
+-- Deployment must publish its validated enforcement projection to learning_definitions
+-- with the service role. No duplicated catalog seed; an empty registry fails closed.
+-- Qualifications are retained as metadata, not start/credential gates.
+create table public.learning_definitions (
   id text primary key,
-  availability text not null default 'example' check (availability in ('available', 'example')),
+  availability text not null check (availability in ('available','example')),
+  access text not null default 'public' check (access in ('public','restricted')),
+  start text not null default 'public' check (start in ('public','account','organizer')),
+  coordination text not null default 'independent' check (coordination in ('independent','organized')),
+  completion_methods text[] not null check (cardinality(completion_methods)>0 and completion_methods <@ array['self-report','evidence','organizer']::text[]),
+  required_acknowledgements text[] not null default '{}',
+  qualification_ids text[] not null default '{}'
+);
+create table public.learning_profiles (
+  account_id uuid primary key references public.profiles(id) on delete cascade,
+  account_type text not null default 'learner' check (account_type in ('learner','educator-organizer')),
+  roles text[] not null default '{}' check (roles <@ array['organizer','educator','facilitator']::text[]),
   updated_at timestamptz not null default now()
 );
-
-alter table public.learning_definitions enable row level security;
-revoke all on public.learning_definitions from anon, authenticated;
-grant select on public.learning_definitions to anon, authenticated;
-
-drop policy if exists "learning definitions are public" on public.learning_definitions;
-create policy "learning definitions are public"
-  on public.learning_definitions for select to anon, authenticated
-  using (true);
--- No insert/update/delete policy: only the migration or the service role writes.
-
-insert into public.learning_definitions (id, availability) values
-  ('Breath', 'available'),
-  ('Movement', 'available'),
-  ('Money check-in', 'available'),
-  ('Orientation#what-brought-you-here', 'available'),
-  ('listening-exchange', 'available'),
-  ('community-observation-project', 'available'),
-  ('community-workshop', 'example'),
-  ('vitruvian-field-visit', 'example')
-on conflict (id) do nothing;
-
--- ------------------------------------------------------------------- types ---
-
-do $$ begin
-  create type public.learning_account_type as enum ('learner', 'educator-organizer');
-exception when duplicate_object then null; end $$;
-
-do $$ begin
-  create type public.learning_instance_state as enum ('planned', 'active', 'completed', 'cancelled');
-exception when duplicate_object then null; end $$;
-
-do $$ begin
-  create type public.learning_participation_status as enum ('completed', 'pending', 'verified', 'changes_requested');
-exception when duplicate_object then null; end $$;
-
-do $$ begin
-  create type public.learning_completion_method as enum ('self-report', 'evidence', 'organizer');
-exception when duplicate_object then null; end $$;
-
--- ---------------------------------------------------------------- profiles ---
--- One extension row per account. The account type and self-selected roles live
--- here; qualifications do not, because they are issued rather than chosen.
-
-create table if not exists public.learning_profiles (
-  account_id uuid primary key references public.profiles (id) on delete cascade,
-  account_type public.learning_account_type not null default 'learner',
-  roles text[] not null default '{}',
-  updated_at timestamptz not null default now(),
-  constraint learning_profiles_roles_self_selectable
-    check (roles <@ array['organizer', 'educator', 'facilitator']::text[])
-);
-
-alter table public.learning_profiles enable row level security;
-revoke all on public.learning_profiles from anon, authenticated;
-grant select, insert, update on public.learning_profiles to authenticated;
-
-drop policy if exists "read own learning profile or any as staff" on public.learning_profiles;
-create policy "read own learning profile or any as staff"
-  on public.learning_profiles for select to authenticated
-  using (account_id = auth.uid() or public.is_staff());
-
-drop policy if exists "insert own learning profile" on public.learning_profiles;
-create policy "insert own learning profile"
-  on public.learning_profiles for insert to authenticated
-  with check (
-    account_id = auth.uid()
-    and roles <@ array['organizer', 'educator', 'facilitator']::text[]
-  );
-
-drop policy if exists "update own learning profile" on public.learning_profiles;
-create policy "update own learning profile"
-  on public.learning_profiles for update to authenticated
-  using (account_id = auth.uid())
-  with check (
-    account_id = auth.uid()
-    and roles <@ array['organizer', 'educator', 'facilitator']::text[]
-  );
-
--- ---------------------------------------------------------- qualifications ---
--- Issued by an authority. Readable by the holder and staff; never writable by
--- an authenticated browser, so no account can grant itself a qualification.
-
-create table if not exists public.learning_qualifications (
+create table public.learning_qualifications (
   id uuid primary key default gen_random_uuid(),
-  account_id uuid not null references public.profiles (id) on delete cascade,
+  account_id uuid not null references public.profiles(id) on delete cascade,
   qualification_id text not null,
-  issued_by uuid references public.profiles (id) on delete set null,
+  issued_by uuid references public.profiles(id),
   issued_at timestamptz not null default now(),
-  unique (account_id, qualification_id)
+  unique(account_id,qualification_id)
 );
-
-alter table public.learning_qualifications enable row level security;
-revoke all on public.learning_qualifications from anon, authenticated;
-grant select on public.learning_qualifications to authenticated;
-
-drop policy if exists "read own qualifications or any as staff" on public.learning_qualifications;
-create policy "read own qualifications or any as staff"
-  on public.learning_qualifications for select to authenticated
-  using (account_id = auth.uid() or public.is_staff());
--- No insert/update/delete policy: issuing is a service-role act.
-
--- --------------------------------------------------------------- instances ---
-
-create table if not exists public.learning_instances (
+create table public.learning_instances (
   id uuid primary key default gen_random_uuid(),
-  definition_id text not null,
+  definition_id text not null references public.learning_definitions(id),
   title text not null,
-  state public.learning_instance_state not null default 'planned',
-  owner uuid not null references public.profiles (id) on delete cascade,
-  organizer uuid references public.profiles (id) on delete set null,
+  state text not null default 'planned' check (state in ('planned','active','completed','cancelled')),
+  owner uuid not null references public.profiles(id) on delete cascade,
+  organizer uuid references public.profiles(id),
   planned_at timestamptz,
   notes text not null default '',
   acknowledged_requirements text[] not null default '{}',
+  guest_source text,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  unique(owner,guest_source),
+  unique(id,definition_id),
+  check (organizer is null or organizer=owner)
 );
-
-create index if not exists learning_instances_owner_idx on public.learning_instances (owner);
-create index if not exists learning_instances_organizer_idx on public.learning_instances (organizer);
-create index if not exists learning_instances_state_idx on public.learning_instances (state);
-
--- Created here because the instance read policy below consults it.
-create table if not exists public.learning_instance_participants (
-  instance_id uuid not null references public.learning_instances (id) on delete cascade,
-  account_id uuid not null references public.profiles (id) on delete cascade,
+create table public.learning_instance_participants (
+  instance_id uuid not null references public.learning_instances(id) on delete cascade,
+  account_id uuid not null references public.profiles(id) on delete cascade,
   joined_at timestamptz not null default now(),
-  primary key (instance_id, account_id)
+  primary key(instance_id,account_id)
 );
-
-create index if not exists learning_participants_account_idx
-  on public.learning_instance_participants (account_id);
-
--- Access helpers used inside the policies below. They are security definer so a
--- policy on one table can ask about another without re-entering row-level
--- security (which would recurse between instances and participants).
-
-create or replace function public.learning_is_participant(p_instance_id uuid)
-returns boolean
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select exists (
-    select 1 from public.learning_instance_participants
-    where instance_id = p_instance_id and account_id = auth.uid()
-  );
-$$;
-
-create or replace function public.learning_is_instance_owner_or_organizer(p_instance_id uuid)
-returns boolean
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select exists (
-    select 1 from public.learning_instances
-    where id = p_instance_id and (owner = auth.uid() or organizer = auth.uid())
-  );
-$$;
-
-create or replace function public.learning_is_instance_organizer(p_instance_id uuid)
-returns boolean
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select exists (
-    select 1 from public.learning_instances
-    where id = p_instance_id and organizer = auth.uid()
-  );
-$$;
-
-create or replace function public.learning_instance_is_open(p_instance_id uuid)
-returns boolean
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select exists (
-    select 1 from public.learning_instances
-    where id = p_instance_id and state in ('planned', 'active')
-  );
-$$;
-
-create or replace function public.learning_definition_is_available(p_definition_id text)
-returns boolean
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select exists (
-    select 1 from public.learning_definitions
-    where id = p_definition_id and availability = 'available'
-  );
-$$;
-
-alter table public.learning_instances enable row level security;
-revoke all on public.learning_instances from anon, authenticated;
--- State changes go through public.learning_update_instance(); the browser may
--- only read and create.
-grant select, insert on public.learning_instances to authenticated;
-
-drop policy if exists "read visible learning instances" on public.learning_instances;
-create policy "read visible learning instances"
-  on public.learning_instances for select to authenticated
-  using (
-    owner = auth.uid()
-    or organizer = auth.uid()
-    or public.is_staff()
-    or public.learning_is_participant(id)
-  );
-
-drop policy if exists "create own learning instances" on public.learning_instances;
-create policy "create own learning instances"
-  on public.learning_instances for insert to authenticated
-  with check (
-    owner = auth.uid()
-    and state in ('planned', 'active')
-    and public.learning_definition_is_available(definition_id)
-    and (
-      organizer is null
-      or (
-        organizer = auth.uid()
-        and exists (
-          select 1 from public.learning_profiles lp
-          where lp.account_id = auth.uid() and lp.account_type = 'educator-organizer'
-        )
-      )
-    )
-  );
-
--- -------------------------------------------------------------- participants ---
-
-alter table public.learning_instance_participants enable row level security;
-revoke all on public.learning_instance_participants from anon, authenticated;
-grant select, insert, delete on public.learning_instance_participants to authenticated;
-
-drop policy if exists "read participants of visible instances" on public.learning_instance_participants;
-create policy "read participants of visible instances"
-  on public.learning_instance_participants for select to authenticated
-  using (
-    account_id = auth.uid()
-    or public.is_staff()
-    or public.learning_is_instance_owner_or_organizer(instance_id)
-  );
-
-drop policy if exists "join an open instance" on public.learning_instance_participants;
-create policy "join an open instance"
-  on public.learning_instance_participants for insert to authenticated
-  with check (
-    account_id = auth.uid()
-    and public.learning_instance_is_open(instance_id)
-  );
-
-drop policy if exists "leave an instance" on public.learning_instance_participants;
-create policy "leave an instance"
-  on public.learning_instance_participants for delete to authenticated
-  using (account_id = auth.uid());
-
--- ------------------------------------------------------------ participations ---
-
-create table if not exists public.learning_participations (
+create table public.learning_participations (
   id uuid primary key default gen_random_uuid(),
-  instance_id uuid not null references public.learning_instances (id) on delete cascade,
+  instance_id uuid not null,
   definition_id text not null,
-  account_id uuid not null references public.profiles (id) on delete cascade,
-  method public.learning_completion_method not null,
-  status public.learning_participation_status not null default 'pending',
+  account_id uuid not null,
+  method text not null check (method in ('self-report','evidence','organizer')),
+  status text not null check (status in ('completed','pending','verified','changes_requested')),
   reflection text not null default '',
-  artifact_url text,
-  submission_id uuid references public.submissions (id) on delete set null,
+  artifact_url text check (artifact_url is null or artifact_url ~* '^https?://[^[:space:]/?#]+[^[:space:]]*$'),
+  submission_id uuid references public.submissions(id),
   feedback text,
-  verified_by uuid references public.profiles (id) on delete set null,
+  verified_by uuid references public.profiles(id),
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  foreign key(instance_id,definition_id) references public.learning_instances(id,definition_id),
+  foreign key(instance_id,account_id) references public.learning_instance_participants(instance_id,account_id),
+  unique(instance_id,account_id),
+  check (verified_by is null or verified_by<>account_id),
+  check (method<>'evidence' or artifact_url is not null or submission_id is not null),
+  check (status<>'completed' or method='self-report'),
+  check (status not in ('verified','changes_requested') or verified_by is not null)
 );
+create index on public.learning_instances(owner);
+create index on public.learning_instances(organizer);
+create index on public.learning_instance_participants(account_id);
+create index on public.learning_participations(account_id);
 
-create index if not exists learning_participations_instance_idx
-  on public.learning_participations (instance_id, created_at desc);
-create index if not exists learning_participations_account_idx
-  on public.learning_participations (account_id, created_at desc);
-
+-- No browser table mutations: all writes are authorized RPCs. Security-definer
+-- helpers are private unless explicitly granted at the end of this migration.
+create function public.learning_can_read(p_id uuid) returns boolean
+language sql stable security definer set search_path='' as $$
+ select auth.uid() is not null and exists(select 1 from public.learning_instances i where i.id=p_id and
+ (i.owner=auth.uid() or i.organizer=auth.uid() or public.is_staff() or exists
+ (select 1 from public.learning_instance_participants p where p.instance_id=i.id and p.account_id=auth.uid())));
+$$;
+create function public.learning_can_review(p_id uuid) returns boolean
+language sql stable security definer set search_path='' as $$
+ select auth.uid() is not null and (public.is_staff() or exists(select 1 from public.learning_instances where id=p_id and organizer=auth.uid()));
+$$;
+alter table public.learning_definitions enable row level security;
+alter table public.learning_profiles enable row level security;
+alter table public.learning_qualifications enable row level security;
+alter table public.learning_instances enable row level security;
+alter table public.learning_instance_participants enable row level security;
 alter table public.learning_participations enable row level security;
-revoke all on public.learning_participations from anon, authenticated;
--- Verification goes through public.learning_verify_participation().
-grant select, insert on public.learning_participations to authenticated;
+revoke all on public.learning_definitions,public.learning_profiles,public.learning_qualifications,public.learning_instances,public.learning_instance_participants,public.learning_participations from public,anon,authenticated;
+grant select on public.learning_definitions to anon,authenticated;
+grant select on public.learning_profiles,public.learning_qualifications,public.learning_instances,public.learning_instance_participants,public.learning_participations to authenticated;
+create policy definitions_public on public.learning_definitions for select using(true);
+create policy profile_private on public.learning_profiles for select to authenticated using(account_id=auth.uid());
+create policy qualifications_private on public.learning_qualifications for select to authenticated using(account_id=auth.uid() or public.is_staff());
+create policy instances_private on public.learning_instances for select to authenticated using(public.learning_can_read(id));
+create policy participants_private on public.learning_instance_participants for select to authenticated using(account_id=auth.uid() or public.learning_can_review(instance_id));
+create policy participations_private on public.learning_participations for select to authenticated using(account_id=auth.uid() or public.learning_can_review(instance_id));
 
-drop policy if exists "read own or organized participations" on public.learning_participations;
-create policy "read own or organized participations"
-  on public.learning_participations for select to authenticated
-  using (
-    account_id = auth.uid()
-    or public.is_staff()
-    or public.learning_is_instance_organizer(instance_id)
-  );
-
-drop policy if exists "record own participation" on public.learning_participations;
-create policy "record own participation"
-  on public.learning_participations for insert to authenticated
-  with check (
-    account_id = auth.uid()
-    and public.learning_instance_is_open(instance_id)
-    and public.learning_definition_is_available(definition_id)
-  );
-
--- ----------------------------------------------------------------- helpers ---
-
-create or replace function public.learning_instance_participant_ids(p_instance_id uuid)
-returns uuid[]
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select coalesce(array_agg(account_id order by joined_at), '{}'::uuid[])
-  from public.learning_instance_participants
-  where instance_id = p_instance_id;
-$$;
-
-create or replace function public.learning_instance_json(p_instance public.learning_instances, p_participants uuid[])
-returns jsonb
-language sql
-immutable
-set search_path = ''
-as $$
-  select jsonb_build_object(
-    'id', p_instance.id,
-    'definition_id', p_instance.definition_id,
-    'title', p_instance.title,
-    'state', p_instance.state,
-    'owner', p_instance.owner,
-    'organizer', p_instance.organizer,
-    'participant_ids', coalesce(p_participants, '{}'::uuid[]),
-    'planned_at', p_instance.planned_at,
-    'notes', p_instance.notes,
-    'created_at', p_instance.created_at,
-    'updated_at', p_instance.updated_at
-  );
-$$;
-
-revoke all on function public.learning_instance_participant_ids(uuid) from public, anon;
-revoke all on function public.learning_instance_json(public.learning_instances, uuid[]) from public, anon;
-
--- ------------------------------------------------------------- profile RPC ---
-
-create or replace function public.learning_save_profile(
-  p_account_type text,
-  p_roles text[] default '{}'
-)
-returns public.learning_profiles
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  result public.learning_profiles;
-  clean_roles text[] := coalesce(p_roles, '{}'::text[]);
+create function public.learning_assert_start(p_definition text,p_organizer uuid,p_ack text[],p_guest boolean default false)
+returns void language plpgsql security definer set search_path='' as $$
+declare d public.learning_definitions;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-  if p_account_type is null or p_account_type not in ('learner', 'educator-organizer') then
-    raise exception 'Choose learner or educator-organizer' using errcode = '22023';
-  end if;
-  if not (clean_roles <@ array['organizer', 'educator', 'facilitator']::text[]) then
-    raise exception 'Admin and reviewer roles are reserved and cannot be self-granted'
-      using errcode = '42501';
-  end if;
-
-  insert into public.learning_profiles as lp (account_id, account_type, roles, updated_at)
-  values (auth.uid(), p_account_type::public.learning_account_type, clean_roles, now())
-  on conflict (account_id) do update
-    set account_type = excluded.account_type,
-        roles = excluded.roles,
-        updated_at = now()
-  returning * into result;
-
-  return result;
-end;
+ select * into d from public.learning_definitions where id=p_definition;
+ if d.id is null or d.availability<>'available' then raise exception 'Activity unavailable' using errcode='42501'; end if;
+ -- No restricted-admission allowlist is defined; signed-in is not admission.
+ if d.access<>'public' then raise exception 'Restricted admission not configured' using errcode='42501'; end if;
+ if p_guest and (d.start<>'public' or p_organizer is not null) then
+ raise exception 'Guest activity must allow public start without an organizer' using errcode='42501'; end if;
+ if not (d.required_acknowledgements <@ coalesce(p_ack,'{}')) then raise exception 'Required acknowledgements missing' using errcode='22023'; end if;
+ if d.start='organizer' and p_organizer is null then raise exception 'Organizer required' using errcode='42501'; end if;
+ if p_organizer is not null and (p_organizer<>auth.uid() or not exists(select 1 from public.learning_profiles where account_id=auth.uid() and
+ (account_type='educator-organizer' or roles && array['organizer','educator','facilitator']::text[]))) then
+ raise exception 'Organizer capability required' using errcode='42501'; end if;
+end $$;
+create function public.learning_instance_json(p_id uuid) returns jsonb
+language sql stable security definer set search_path='' as $$
+ select to_jsonb(i)-'guest_source' || jsonb_build_object('participant_ids',coalesce((select jsonb_agg(p.account_id order by p.joined_at)
+ from public.learning_instance_participants p where p.instance_id=i.id and
+ (p.account_id=auth.uid() or public.learning_can_review(i.id))), '[]'::jsonb)) from public.learning_instances i where id=p_id;
 $$;
-
-revoke all on function public.learning_save_profile(text, text[]) from public, anon;
-grant execute on function public.learning_save_profile(text, text[]) to authenticated;
-
--- ----------------------------------------------------------- instance RPCs ---
-
-create or replace function public.learning_create_instance(
-  p_definition_id text,
-  p_title text default null,
-  p_state text default 'planned',
-  p_planned_at timestamptz default null,
-  p_notes text default '',
-  p_organizer uuid default null
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  result public.learning_instances;
+create function public.learning_save_profile(p_account_type text,p_roles text[] default '{}') returns public.learning_profiles
+language plpgsql security definer set search_path='' as $$
+declare r public.learning_profiles;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-  if not exists (
-    select 1 from public.learning_definitions d
-    where d.id = p_definition_id and d.availability = 'available'
-  ) then
-    raise exception 'This is an example activity and cannot be started' using errcode = '42501';
-  end if;
-  if p_state is null or p_state not in ('planned', 'active') then
-    raise exception 'A new instance is planned or active' using errcode = '22023';
-  end if;
-  if p_organizer is not null then
-    if p_organizer <> auth.uid() then
-      raise exception 'Only the organizer may create an organized instance' using errcode = '42501';
-    end if;
-    if not exists (
-      select 1 from public.learning_profiles lp
-      where lp.account_id = auth.uid() and lp.account_type = 'educator-organizer'
-    ) then
-      raise exception 'An educator-organizer account is required to organize' using errcode = '42501';
-    end if;
-  end if;
-
-  insert into public.learning_instances (definition_id, title, state, owner, organizer, planned_at, notes)
-  values (
-    p_definition_id,
-    coalesce(nullif(btrim(p_title), ''), p_definition_id),
-    p_state::public.learning_instance_state,
-    auth.uid(),
-    p_organizer,
-    p_planned_at,
-    coalesce(p_notes, '')
-  )
-  returning * into result;
-
-  insert into public.learning_instance_participants (instance_id, account_id)
-  values (result.id, auth.uid())
-  on conflict do nothing;
-
-  return public.learning_instance_json(result, public.learning_instance_participant_ids(result.id));
-end;
-$$;
-
-revoke all on function public.learning_create_instance(text, text, text, timestamptz, text, uuid) from public, anon;
-grant execute on function public.learning_create_instance(text, text, text, timestamptz, text, uuid) to authenticated;
-
-create or replace function public.learning_update_instance(
-  p_instance_id uuid,
-  p_patch jsonb default '{}'::jsonb
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  current public.learning_instances;
-  result public.learning_instances;
-  next_state public.learning_instance_state;
+ if auth.uid() is null then raise exception 'Not signed in' using errcode='42501'; end if;
+ insert into public.learning_profiles(account_id,account_type,roles) values(auth.uid(),p_account_type,coalesce(p_roles,'{}'))
+ on conflict(account_id) do update set account_type=excluded.account_type,roles=excluded.roles,updated_at=now() returning * into r;
+ return r;
+end $$;
+create function public.learning_create_instance(p_definition_id text,p_title text default null,p_state text default 'planned',p_planned_at timestamptz default null,p_notes text default '',p_organizer uuid default null,p_acknowledged_requirements text[] default '{}') returns jsonb
+language plpgsql security definer set search_path='' as $$
+declare r public.learning_instances;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-
-  select * into current from public.learning_instances where id = p_instance_id for update;
-  if current.id is null then
-    raise exception 'That instance no longer exists' using errcode = 'P0002';
-  end if;
-  if current.owner <> auth.uid() and current.organizer is distinct from auth.uid() then
-    raise exception 'Only the owner or organizer may change this instance' using errcode = '42501';
-  end if;
-
-  next_state := current.state;
-  if p_patch ? 'state' then
-    next_state := (p_patch ->> 'state')::public.learning_instance_state;
-    if next_state <> current.state and not (
-      (current.state = 'planned' and next_state in ('active', 'cancelled'))
-      or (current.state = 'active' and next_state in ('completed', 'cancelled'))
-    ) then
-      raise exception 'An instance cannot move from % to %', current.state, next_state
-        using errcode = '22023';
-    end if;
-  end if;
-
-  update public.learning_instances
-    set title = coalesce(p_patch ->> 'title', title),
-        notes = coalesce(p_patch ->> 'notes', notes),
-        planned_at = case
-          when p_patch ? 'planned_at' then (p_patch ->> 'planned_at')::timestamptz
-          else planned_at
-        end,
-        state = next_state,
-        updated_at = now()
-    where id = p_instance_id
-    returning * into result;
-
-  return public.learning_instance_json(result, public.learning_instance_participant_ids(result.id));
-end;
+ if auth.uid() is null then raise exception 'Not signed in' using errcode='42501'; end if;
+ perform public.learning_assert_start(p_definition_id,p_organizer,p_acknowledged_requirements);
+ if p_state is null or p_state not in ('planned','active') then raise exception 'Invalid initial state' using errcode='22023'; end if;
+ insert into public.learning_instances(definition_id,title,state,owner,organizer,planned_at,notes,acknowledged_requirements)
+ values(p_definition_id,coalesce(p_title,p_definition_id),p_state,auth.uid(),p_organizer,p_planned_at,coalesce(p_notes,''),coalesce(p_acknowledged_requirements,'{}')) returning * into r;
+ insert into public.learning_instance_participants(instance_id,account_id) values(r.id,auth.uid());
+ return public.learning_instance_json(r.id);
+end $$;
+create function public.learning_get_instance(p_instance_id uuid) returns jsonb
+language sql stable security definer set search_path='' as $$
+ select public.learning_instance_json(p_instance_id) where public.learning_can_read(p_instance_id);
 $$;
-
-revoke all on function public.learning_update_instance(uuid, jsonb) from public, anon;
-grant execute on function public.learning_update_instance(uuid, jsonb) to authenticated;
-
-create or replace function public.learning_join_instance(p_instance_id uuid)
-returns jsonb
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  current public.learning_instances;
+create function public.learning_list_instances(p_organizing boolean default false) returns setof jsonb
+language sql stable security definer set search_path='' as $$
+ select public.learning_instance_json(i.id) from public.learning_instances i where auth.uid() is not null and
+ ((p_organizing and i.organizer=auth.uid()) or (not p_organizing and (i.owner=auth.uid() or exists
+ (select 1 from public.learning_instance_participants p where p.instance_id=i.id and p.account_id=auth.uid())))) order by i.created_at desc;
+$$;
+-- Deliberately definer: a non-member cannot SELECT the private instance.
+-- Authenticated-only, public/open organized invitations, five scoped fields.
+create function public.learning_get_join_preview(p_instance_id uuid) returns jsonb
+language sql stable security definer set search_path='' as $$
+ select jsonb_build_object('id',i.id,'definitionId',i.definition_id,'title',i.title,'state',i.state,'plannedAt',i.planned_at)
+ from public.learning_instances i join public.learning_definitions d on d.id=i.definition_id
+ where auth.uid() is not null and i.id=p_instance_id and i.organizer is not null and i.state in ('planned','active') and d.availability='available' and d.access='public';
+$$;
+create function public.learning_join_instance(p_instance_id uuid,p_acknowledged_requirements text[] default '{}') returns jsonb
+language plpgsql security definer set search_path='' as $$
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-
-  select * into current from public.learning_instances where id = p_instance_id for update;
-  if current.id is null then
-    raise exception 'That instance no longer exists' using errcode = 'P0002';
-  end if;
-  if current.state not in ('planned', 'active') then
-    raise exception 'This instance is closed to new participants' using errcode = '22023';
-  end if;
-
-  insert into public.learning_instance_participants (instance_id, account_id)
-  values (p_instance_id, auth.uid())
-  on conflict do nothing;
-
-  return public.learning_instance_json(current, public.learning_instance_participant_ids(current.id));
-end;
-$$;
-
-revoke all on function public.learning_join_instance(uuid) from public, anon;
-grant execute on function public.learning_join_instance(uuid) to authenticated;
-
-create or replace function public.learning_get_instance(p_instance_id uuid)
-returns jsonb
-language plpgsql
-stable
-security definer
-set search_path = ''
-as $$
-declare
-  current public.learning_instances;
+ perform 1 from public.learning_instances where id=p_instance_id for update;
+ if public.learning_get_join_preview(p_instance_id) is null then raise exception 'Invitation unavailable' using errcode='42501'; end if;
+ if not exists(select 1 from public.learning_instances i join public.learning_definitions d on d.id=i.definition_id where i.id=p_instance_id
+ and d.required_acknowledgements <@ coalesce(p_acknowledged_requirements,'{}')) then raise exception 'Required join acknowledgements missing' using errcode='22023'; end if;
+ insert into public.learning_instance_participants(instance_id,account_id) values(p_instance_id,auth.uid()) on conflict do nothing;
+ return public.learning_instance_json(p_instance_id);
+end $$;
+create function public.learning_update_instance(p_instance_id uuid,p_patch jsonb default '{}') returns jsonb
+language plpgsql security definer set search_path='' as $$
+declare i public.learning_instances; s text;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-
-  select * into current from public.learning_instances where id = p_instance_id;
-  if current.id is null then
-    return null;
-  end if;
-  if not (
-    current.owner = auth.uid()
-    or current.organizer = auth.uid()
-    or public.is_staff()
-    or exists (
-      select 1 from public.learning_instance_participants p
-      where p.instance_id = current.id and p.account_id = auth.uid()
-    )
-  ) then
-    return null;
-  end if;
-
-  return public.learning_instance_json(current, public.learning_instance_participant_ids(current.id));
-end;
+ select * into i from public.learning_instances where id=p_instance_id for update;
+ if auth.uid() is null or coalesce(i.organizer,i.owner) is distinct from auth.uid() then raise exception 'Only session controller may update' using errcode='42501'; end if;
+ if p_patch-'title'-'notes'-'planned_at'-'state'<>'{}'::jsonb then raise exception 'Unknown instance patch field'; end if;
+ s:=case when p_patch ? 'state' then p_patch->>'state' else i.state end;
+ if s is null or not (s=i.state or (i.state='planned' and s in ('active','cancelled')) or (i.state='active' and s in ('completed','cancelled'))) then raise exception 'Invalid transition' using errcode='22023'; end if;
+ update public.learning_instances set title=coalesce(p_patch->>'title',title),notes=coalesce(p_patch->>'notes',notes),state=s,
+ planned_at=case when p_patch ? 'planned_at' then (p_patch->>'planned_at')::timestamptz else planned_at end,updated_at=now() where id=i.id;
+ return public.learning_instance_json(i.id);
+end $$;
+create function public.learning_list_participations(p_instance_id uuid default null) returns setof public.learning_participations
+language sql stable security definer set search_path='' as $$
+ select p.* from public.learning_participations p where auth.uid() is not null and
+ (p_instance_id is null or p.instance_id=p_instance_id) and (p.account_id=auth.uid() or (p_instance_id is not null and public.learning_can_review(p.instance_id))) order by p.created_at desc;
 $$;
-
-revoke all on function public.learning_get_instance(uuid) from public, anon;
-grant execute on function public.learning_get_instance(uuid) to authenticated;
-
-create or replace function public.learning_list_instances(p_organizing boolean default false)
-returns setof jsonb
-language plpgsql
-stable
-security definer
-set search_path = ''
-as $$
+create function public.learning_complete_instance(p_instance_id uuid,p_method text,p_reflection text default '',p_artifact_url text default null,p_submission_id uuid default null) returns public.learning_participations
+language plpgsql security definer set search_path='' as $$
+declare i public.learning_instances; d public.learning_definitions; r public.learning_participations; old public.learning_participations;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-
-  return query
-    select public.learning_instance_json(i, public.learning_instance_participant_ids(i.id))
-    from public.learning_instances i
-    where (
-      (coalesce(p_organizing, false) and i.organizer = auth.uid())
-      or (
-        not coalesce(p_organizing, false)
-        and (
-          i.owner = auth.uid()
-          or i.organizer = auth.uid()
-          or exists (
-            select 1 from public.learning_instance_participants p
-            where p.instance_id = i.id and p.account_id = auth.uid()
-          )
-        )
-      )
-    )
-    order by i.created_at desc;
-end;
-$$;
-
-revoke all on function public.learning_list_instances(boolean) from public, anon;
-grant execute on function public.learning_list_instances(boolean) to authenticated;
-
--- ------------------------------------------------------ participation RPCs ---
-
-create or replace function public.learning_list_participations(p_instance_id uuid default null)
-returns setof public.learning_participations
-language plpgsql
-stable
-security definer
-set search_path = ''
-as $$
+ select * into i from public.learning_instances where id=p_instance_id for update;
+ if auth.uid() is null or not exists(select 1 from public.learning_instance_participants where instance_id=i.id and account_id=auth.uid()) then raise exception 'Membership required' using errcode='42501'; end if;
+ -- Existing members may report/resubmit after the session ends; joining is
+ -- closed separately. Cancellation, not another member's completion, blocks it.
+ if i.state='cancelled' then raise exception 'Instance cancelled' using errcode='22023'; end if;
+ select * into d from public.learning_definitions where id=i.definition_id;
+ if d.availability<>'available' or p_method is null or not (p_method=any(d.completion_methods)) then raise exception 'Method unavailable' using errcode='22023'; end if;
+ if p_submission_id is not null and not exists(select 1 from public.submissions where id=p_submission_id and owner=auth.uid() and note_id=i.definition_id) then raise exception 'Submission must belong to participant and activity' using errcode='42501'; end if;
+ select * into old from public.learning_participations where instance_id=i.id and account_id=auth.uid() for update;
+ if old.id is not null and old.status<>'changes_requested' then raise exception 'Already completed' using errcode='23505'; end if;
+ insert into public.learning_participations(instance_id,definition_id,account_id,method,status,reflection,artifact_url,submission_id)
+ values(i.id,i.definition_id,auth.uid(),p_method,case when p_method='self-report' then 'completed' else 'pending' end,coalesce(p_reflection,''),nullif(btrim(p_artifact_url),''),p_submission_id)
+ on conflict(instance_id,account_id) do update set method=excluded.method,status=excluded.status,reflection=excluded.reflection,artifact_url=excluded.artifact_url,submission_id=excluded.submission_id,feedback=null,verified_by=null,updated_at=now() returning * into r;
+ return r;
+end $$;
+create function public.learning_verify_participation(p_participation_id uuid,p_status text,p_feedback text default '') returns public.learning_participations
+language plpgsql security definer set search_path='' as $$
+declare r public.learning_participations;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
+ select * into r from public.learning_participations where id=p_participation_id for update;
+ if auth.uid() is null or r.id is null or r.account_id=auth.uid() or not public.learning_can_review(r.instance_id) then raise exception 'Verification forbidden' using errcode='42501'; end if;
+ if p_status is null or p_status not in ('verified','changes_requested') or r.status not in ('pending','completed') then raise exception 'Invalid verification transition' using errcode='22023'; end if;
+ if p_status='changes_requested' and btrim(coalesce(p_feedback,''))='' then raise exception 'Feedback required' using errcode='22023'; end if;
+ update public.learning_participations set status=p_status,feedback=nullif(btrim(p_feedback),''),verified_by=auth.uid(),updated_at=now() where id=r.id returning * into r;
+ return r;
+end $$;
 
-  return query
-    select p.*
-    from public.learning_participations p
-    where (
-      (p_instance_id is null and p.account_id = auth.uid())
-      or (
-        p_instance_id is not null
-        and p.instance_id = p_instance_id
-        and (
-          p.account_id = auth.uid()
-          or public.is_staff()
-          or exists (
-            select 1 from public.learning_instances i
-            where i.id = p.instance_id and i.organizer = auth.uid()
-          )
-        )
-      )
-    )
-    order by p.created_at desc;
-end;
-$$;
-
-revoke all on function public.learning_list_participations(uuid) from public, anon;
-grant execute on function public.learning_list_participations(uuid) to authenticated;
-
-create or replace function public.learning_complete_instance(
-  p_instance_id uuid,
-  p_method text,
-  p_reflection text default '',
-  p_artifact_url text default null,
-  p_submission_id uuid default null
-)
-returns public.learning_participations
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  current public.learning_instances;
-  result public.learning_participations;
-  first_status public.learning_participation_status;
+-- Issued staff have a review queue for independent evidence with no organizer.
+create function public.learning_list_review_queue() returns setof public.learning_participations
+language plpgsql stable security definer set search_path='' as $$
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-  if p_method is null or p_method not in ('self-report', 'evidence', 'organizer') then
-    raise exception 'Unknown completion method' using errcode = '22023';
-  end if;
+ if auth.uid() is null or not public.is_staff() then raise exception 'Issued reviewer required' using errcode='42501'; end if;
+ return query select p.* from public.learning_participations p
+ where p.status='pending' and p.account_id<>auth.uid() order by p.created_at;
+end $$;
 
-  select * into current from public.learning_instances where id = p_instance_id;
-  if current.id is null then
-    raise exception 'That instance no longer exists' using errcode = 'P0002';
-  end if;
-  if current.state not in ('planned', 'active') then
-    raise exception 'This instance is no longer open' using errcode = '22023';
-  end if;
-  if p_method = 'evidence' and p_submission_id is null then
-    raise exception 'Evidence requires an upload or a linked submission' using errcode = '22023';
-  end if;
-  if p_submission_id is not null and not exists (
-    select 1 from public.submissions s where s.id = p_submission_id and s.owner = auth.uid()
-  ) then
-    raise exception 'That submission is not yours' using errcode = '42501';
-  end if;
-  if p_artifact_url is not null and btrim(p_artifact_url) <> '' and p_artifact_url !~* '^https?://' then
-    raise exception 'An artifact link must be http(s)' using errcode = '22023';
-  end if;
-
-  insert into public.learning_instance_participants (instance_id, account_id)
-  values (p_instance_id, auth.uid())
-  on conflict do nothing;
-
-  first_status := case
-    when p_method = 'evidence' then 'pending'::public.learning_participation_status
-    else 'completed'::public.learning_participation_status
-  end;
-
-  insert into public.learning_participations (
-    instance_id, definition_id, account_id, method, status, reflection, artifact_url, submission_id
-  )
-  values (
-    p_instance_id,
-    current.definition_id,
-    auth.uid(),
-    p_method::public.learning_completion_method,
-    first_status,
-    coalesce(p_reflection, ''),
-    nullif(btrim(coalesce(p_artifact_url, '')), ''),
-    p_submission_id
-  )
-  returning * into result;
-
-  return result;
-end;
+-- Evidence sharing is tied to a valid learning participation, never a broad
+-- organizer grant on legacy submissions, profiles, or storage path prefixes.
+create function public.learning_can_read_evidence(p_submission_id uuid) returns boolean
+language sql stable security definer set search_path='' as $$
+ select auth.uid() is not null and exists (
+  select 1 from public.learning_participations p
+  join public.submissions s on s.id=p.submission_id and s.owner=p.account_id and s.note_id=p.definition_id
+  where p.submission_id=p_submission_id
+   and (p.account_id=auth.uid() or public.learning_can_review(p.instance_id)));
 $$;
-
-revoke all on function public.learning_complete_instance(uuid, text, text, text, uuid) from public, anon;
-grant execute on function public.learning_complete_instance(uuid, text, text, text, uuid) to authenticated;
-
-create or replace function public.learning_verify_participation(
-  p_participation_id uuid,
-  p_status text,
-  p_feedback text default ''
-)
-returns public.learning_participations
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  current public.learning_participations;
-  instance public.learning_instances;
-  result public.learning_participations;
+create function public.learning_get_evidence_reference(p_participation_id uuid) returns jsonb
+language plpgsql stable security definer set search_path='' as $$
+declare p public.learning_participations;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
-  if p_status is null or p_status not in ('verified', 'changes_requested') then
-    raise exception 'Choose verified or changes requested' using errcode = '22023';
-  end if;
-  if p_status = 'changes_requested' and btrim(coalesce(p_feedback, '')) = '' then
-    raise exception 'Feedback is required when requesting changes' using errcode = '22023';
-  end if;
+ select * into p from public.learning_participations where id=p_participation_id;
+ if auth.uid() is null or p.id is null or not (p.account_id=auth.uid() or public.learning_can_review(p.instance_id)) then
+  raise exception 'Evidence access forbidden' using errcode='42501';
+ end if;
+ if p.submission_id is not null and not exists (
+  select 1 from public.submissions s where s.id=p.submission_id and s.owner=p.account_id and s.note_id=p.definition_id) then
+  raise exception 'Invalid linked submission' using errcode='42501';
+ end if;
+ return jsonb_build_object('submission_id',p.submission_id);
+end $$;
+create policy learning_linked_evidence_read on public.evidence for select to authenticated
+ using (public.learning_can_read_evidence(submission_id));
+create policy learning_linked_storage_read on storage.objects for select to authenticated
+ using (bucket_id='evidence' and exists (
+  select 1 from public.evidence e where e.object_path=storage.objects.name
+   and public.learning_can_read_evidence(e.submission_id)));
 
-  select * into current from public.learning_participations where id = p_participation_id for update;
-  if current.id is null then
-    raise exception 'That completion no longer exists' using errcode = 'P0002';
-  end if;
-
-  select * into instance from public.learning_instances where id = current.instance_id;
-  if not (instance.organizer = auth.uid() or public.is_staff()) then
-    raise exception 'Only the organizer or a reviewer may verify this completion'
-      using errcode = '42501';
-  end if;
-  if current.status not in ('pending', 'completed') then
-    raise exception 'That completion has already been decided' using errcode = '22023';
-  end if;
-
-  update public.learning_participations
-    set status = p_status::public.learning_participation_status,
-        feedback = nullif(btrim(coalesce(p_feedback, '')), ''),
-        verified_by = auth.uid(),
-        updated_at = now()
-    where id = p_participation_id
-    returning * into result;
-
-  return result;
-end;
-$$;
-
-revoke all on function public.learning_verify_participation(uuid, text, text) from public, anon;
-grant execute on function public.learning_verify_participation(uuid, text, text) to authenticated;
-
--- -------------------------------------------------------- guest migration ---
--- Moves this browser's guest records into the signed-in account. Idempotent on
--- the client side; the server treats each call as a fresh insert. A failure
--- rolls the whole call back, so the guest originals stay in localStorage.
-
-create or replace function public.learning_import_guest(p_payload jsonb)
-returns jsonb
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  item jsonb;
-  new_instance_id uuid;
-  id_map jsonb := '{}'::jsonb;
-  instance_count integer := 0;
-  participation_count integer := 0;
+-- Stable guest source keys survive an HTTP timeout after commit. Retries never
+-- overwrite existing account work or reuse another account's imported ids.
+create function public.learning_import_guest(p_payload jsonb) returns jsonb
+language plpgsql security definer set search_path='' as $$
+declare item jsonb; part jsonb; i public.learning_instances; d public.learning_definitions; source text; n int:=0; m int:=0; ack text[];
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in' using errcode = '42501';
-  end if;
+ if auth.uid() is null then raise exception 'Not signed in' using errcode='42501'; end if;
+ if jsonb_typeof(p_payload->'instances') is distinct from 'array' or jsonb_typeof(p_payload->'participations') is distinct from 'array' then raise exception 'Invalid import'; end if;
+ -- Serialize same-account imports including timeout retries and duplicate keys.
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(auth.uid()::text,0));
+ for item in select value from jsonb_array_elements(p_payload->'instances') loop
+  source:=item->>'id';
+  if source is null or source='' or nullif(item->>'organizerId','') is not null then raise exception 'Invalid guest identity or organizer'; end if;
+  ack:=array(select jsonb_array_elements_text(coalesce(item->'acknowledgedRequirements','[]')));
+  perform public.learning_assert_start(item->>'definitionId',null,ack,true);
+  select * into d from public.learning_definitions where id=item->>'definitionId';
+  insert into public.learning_instances(definition_id,title,state,owner,planned_at,notes,acknowledged_requirements,guest_source)
+  values(d.id,coalesce(item->>'title',d.id),item->>'state',auth.uid(),nullif(item->>'plannedAt','')::timestamptz,coalesce(item->>'notes',''),ack,source)
+  on conflict(owner,guest_source) do nothing;
+  select * into i from public.learning_instances where owner=auth.uid() and guest_source=source;
+  if i.definition_id<>d.id then raise exception 'Import identity conflict'; end if;
+  insert into public.learning_instance_participants(instance_id,account_id) values(i.id,auth.uid()) on conflict do nothing;
+  n:=n+1;
+ end loop;
+ for part in select value from jsonb_array_elements(p_payload->'participations') loop
+  select * into i from public.learning_instances where owner=auth.uid() and guest_source=part->>'instanceId';
+  if i.id is null or not exists(select 1 from jsonb_array_elements(p_payload->'instances') x where x->>'id'=part->>'instanceId') or i.definition_id is distinct from part->>'definitionId' then raise exception 'Invalid participation instance'; end if;
+  select * into d from public.learning_definitions where id=i.definition_id;
+  if part->>'method' is null or not (part->>'method'=any(d.completion_methods)) or nullif(part->>'submissionId','') is not null then raise exception 'Invalid imported completion'; end if;
+  insert into public.learning_participations(instance_id,definition_id,account_id,method,status,reflection,artifact_url)
+  values(i.id,i.definition_id,auth.uid(),part->>'method',case when part->>'method'='self-report' then 'completed' else 'pending' end,coalesce(part->>'reflection',''),nullif(btrim(part->>'artifactUrl'),''))
+  on conflict(instance_id,account_id) do nothing;
+  m:=m+1;
+ end loop;
+ return jsonb_build_object('instances',n,'participants',n,'participations',m);
+end $$;
 
-  for item in select * from jsonb_array_elements(coalesce(p_payload -> 'instances', '[]'::jsonb)) loop
-    if not exists (
-      select 1 from public.learning_definitions d
-      where d.id = item ->> 'definitionId' and d.availability = 'available'
-    ) then
-      continue;
-    end if;
-
-    insert into public.learning_instances (definition_id, title, state, owner, organizer, planned_at, notes)
-    values (
-      item ->> 'definitionId',
-      coalesce(nullif(item ->> 'title', ''), item ->> 'definitionId'),
-      case
-        when item ->> 'state' in ('planned', 'active', 'completed', 'cancelled')
-          then (item ->> 'state')::public.learning_instance_state
-        else 'planned'::public.learning_instance_state
-      end,
-      auth.uid(),
-      null,
-      case
-        when item ? 'plannedAt' and nullif(item ->> 'plannedAt', '') is not null
-          then (item ->> 'plannedAt')::timestamptz
-        else null
-      end,
-      coalesce(item ->> 'notes', '')
-    )
-    returning id into new_instance_id;
-
-    id_map := id_map || jsonb_build_object(item ->> 'id', new_instance_id::text);
-    instance_count := instance_count + 1;
-
-    insert into public.learning_instance_participants (instance_id, account_id)
-    values (new_instance_id, auth.uid())
-    on conflict do nothing;
-  end loop;
-
-  for item in select * from jsonb_array_elements(coalesce(p_payload -> 'participations', '[]'::jsonb)) loop
-    if not (id_map ? (item ->> 'instanceId')) then
-      continue;
-    end if;
-
-    insert into public.learning_participations (
-      instance_id, definition_id, account_id, method, status, reflection, artifact_url
-    )
-    values (
-      (id_map ->> (item ->> 'instanceId'))::uuid,
-      item ->> 'definitionId',
-      auth.uid(),
-      (coalesce(item ->> 'method', 'self-report'))::public.learning_completion_method,
-      case
-        when item ->> 'status' in ('completed', 'pending', 'verified', 'changes_requested')
-          then (item ->> 'status')::public.learning_participation_status
-        else 'completed'::public.learning_participation_status
-      end,
-      coalesce(item ->> 'reflection', ''),
-      nullif(btrim(coalesce(item ->> 'artifactUrl', '')), '')
-    );
-
-    participation_count := participation_count + 1;
-  end loop;
-
-  return jsonb_build_object(
-    'instances', instance_count,
-    'participants', instance_count,
-    'participations', participation_count
-  );
-end;
-$$;
-
-revoke all on function public.learning_import_guest(jsonb) from public, anon;
-grant execute on function public.learning_import_guest(jsonb) to authenticated;
+-- Default PostgreSQL EXECUTE is PUBLIC, including security-definer functions.
+-- Revoke every learning function, then expose only the authorized API/helpers
+-- required by RLS. In particular learning_instance_json is never callable.
+do $$ declare f record; begin
+ for f in select p.oid::regprocedure as signature from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname like 'learning_%' loop
+ execute format('revoke all on function %s from public,anon,authenticated',f.signature);
+ end loop;
+end $$;
+grant execute on function public.learning_list_review_queue(),public.learning_can_read_evidence(uuid),public.learning_get_evidence_reference(uuid),public.learning_can_read(uuid),public.learning_can_review(uuid),public.learning_save_profile(text,text[]),public.learning_create_instance(text,text,text,timestamptz,text,uuid,text[]),public.learning_get_instance(uuid),public.learning_list_instances(boolean),public.learning_get_join_preview(uuid),public.learning_join_instance(uuid,text[]),public.learning_update_instance(uuid,jsonb),public.learning_list_participations(uuid),public.learning_complete_instance(uuid,text,text,text,uuid),public.learning_verify_participation(uuid,text,text),public.learning_import_guest(jsonb) to authenticated;

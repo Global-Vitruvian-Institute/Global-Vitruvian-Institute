@@ -2,9 +2,10 @@
 
 Project: `Vitruvian` (`https://qplbfsnhrrsmudpnppoy.supabase.co`, `us-east-1`).
 
-One project is fine while there is no real participant data. Before real
-sign-ups, either reset this project or create a separate production project and
-re-run the migration there.
+Do not reset an existing project or re-run initial migrations over live data.
+Use a staging project or disposable local database for synthetic write tests.
+The learning-platform release below is additive; no production database changes
+have been applied as part of its implementation.
 
 ## 1. Run the schema
 
@@ -13,6 +14,9 @@ Open **SQL Editor → New query** and run the migrations **in order**:
 1. [`supabase/migrations/20261122000001_initial.sql`](../supabase/migrations/20261122000001_initial.sql)
 2. [`supabase/migrations/20261122000002_reading_stats.sql`](../supabase/migrations/20261122000002_reading_stats.sql)
 3. [`supabase/migrations/20261122000003_review_hardening.sql`](../supabase/migrations/20261122000003_review_hardening.sql)
+4. [`supabase/migrations/20261122000004_repair_functions.sql`](../supabase/migrations/20261122000004_repair_functions.sql)
+5. [`supabase/migrations/20261122000005_open_signup.sql`](../supabase/migrations/20261122000005_open_signup.sql)
+6. [`supabase/migrations/20261201000006_learning_platform.sql`](../supabase/migrations/20261201000006_learning_platform.sql) — then publish the generated catalog below.
 
 Migration 0001 creates profiles, invitations, submissions, evidence, reviews,
 reading statistics, row-level security, and the private `evidence` bucket
@@ -96,7 +100,7 @@ participants.
 
 ## 4. Verify the database
 
-After all three migrations, **Table Editor** should show:
+After migrations 0001–0005, **Table Editor** should show:
 
 `invites`, `profiles`, `submissions`, `evidence`, `reviews`, `reading_stats`,
 `account_stats`.
@@ -165,3 +169,69 @@ address.
 5. Participant sees the decision but cannot change status directly.
 6. Participant pins and unpins the reviewed submission from User info.
 7. Participant cannot delete or replace the verified submission or its file.
+
+## Learning platform release
+
+Migration `20261201000006_learning_platform.sql` adds the learning profile,
+qualification metadata, reusable-definition enforcement registry, activity
+instances, participant membership, and participation records. It does not
+rewrite the existing profiles/submissions or grant self-selected roles staff
+privileges. Private instance/evidence authorization is enforced by RLS and narrow
+RPCs. The restricted-admission policy is intentionally undefined and fails closed.
+
+**This migration has not been applied to the live project by the coding agent.**
+Review and test it in staging first, then apply it using the project's existing
+migration process. Do not mark `0006` baselined unless it has actually run.
+
+### Publish the catalog with the same release
+
+The migration intentionally contains no hardcoded activity seed. Generate its
+validated enforcement projection from the same Markdown used by the browser:
+
+```sh
+npm run build
+# Review dist/learning-catalog.sql
+```
+
+Apply **`dist/learning-catalog.sql` after migration 0006**, using an owner/service
+role in the SQL editor or a protected deployment process. Never put that
+credential in the site. Re-apply the generated projection when activity metadata
+changes. It upserts published definitions and withdraws removed offers without
+deleting historical instances. An empty registry fails closed for account starts;
+public reading and browser-local guest activities still work.
+
+For a fresh development/staging database with an explicitly chosen direct URL:
+
+```sh
+psql "$STAGING_DATABASE_URL" -v ON_ERROR_STOP=1 -f supabase/migrations/20261201000006_learning_platform.sql
+psql "$STAGING_DATABASE_URL" -v ON_ERROR_STOP=1 -f dist/learning-catalog.sql
+```
+
+These commands are **not** an instruction to run against production or an already
+migrated database. Ensure prerequisites 0001–0005 are present.
+
+### Acceptance checks with synthetic staging accounts
+
+1. Signed out: Course, Explore, catalog, all previews, and template resources
+   remain readable. Guest plans/completions survive reload; storage errors retain
+   the form. Public previews do not wait for the account service.
+2. Sign in: use Me's explicit import to move guest activities once. Retry an
+   interrupted import and confirm no duplication or asserted verification.
+3. Self-select a learning role/account type; create an organized instance and
+   copy its invitation. An unrelated learner sees only safe join metadata before
+   joining, never notes, roster, or submissions.
+4. Join as a different learner, acknowledge requirements, and submit a reflection
+   plus evidence file/artifact. Confirm only that learner, the linked organizer,
+   and issued staff can read the files. Another organizer/participant cannot.
+5. Organizer requests changes with feedback; participant resubmits the same
+   participation; organizer verifies. No self-verification or duplicate record.
+6. Confirm session state is independent of participation outcome, verified work
+   appears in Me, and the organizer can still use Learn/Activities personally.
+7. Direct browser table writes, forged staff roles/qualification claims, wrong
+   submission ownership/activity links, bypassed requirements, example starts,
+   and undefined restricted admission are refused.
+
+`npm test` includes these SQL authorization/uniqueness invariants in a disposable
+local PostgreSQL cluster where server binaries are available; the browser suite
+uses only the isolated local demo. Neither is proof that the live release has
+been applied or accepted.

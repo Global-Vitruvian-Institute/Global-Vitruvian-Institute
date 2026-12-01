@@ -22,7 +22,8 @@ import { fetchStatic as fetch } from './static-api.js';
 import { wikipediaArticle } from './wikipedia.js';
 import { designPaneLayout, designContextRequest, designContextHeading } from './design-context.js';
 import { loadRuntimeStore } from './store-config.js';
-import { createLearningContext } from './learning-context.js';
+import { createLearningContext, publishedDefinitions } from './learning-context.js';
+import { GUEST_LEARNING_DISCLOSURE } from './learning-store.js';
 import { createActivitiesUi } from './activities-ui.js';
 import { createOrganizeUi } from './organize-ui.js';
 import { createMeUi } from './me-ui.js';
@@ -68,9 +69,9 @@ const els = {
   navLearn: document.getElementById('nav-learn'),
   navActivities: document.getElementById('nav-activities'),
   navOrganize: document.getElementById('nav-organize'),
-  activities: document.getElementById('activities'),
+  activities: document.getElementById('activities-region'),
   activitiesContent: document.getElementById('activities-content'),
-  organize: document.getElementById('organize'),
+  organize: document.getElementById('organize-region'),
   organizeContent: document.getElementById('organize-content'),
   account: document.getElementById('account'),
   accountContent: document.getElementById('account-content'),
@@ -262,15 +263,9 @@ function routeFromUrl() {
     needsReplace = true;
   }
 
-  // An activity id only narrows a page. When the published catalog is known and
-  // does not contain it, the URL is rewritten without it rather than carried.
-  const published = state.bootstrap?.activities;
-  const known = Array.isArray(published) && published.length ? new Set(published.map(entry => entry.id)) : null;
-  let activity = parsed.activity ?? null;
-  if (activity && known && !known.has(activity)) {
-    activity = null;
-    needsReplace = true;
-  }
+  // Keep unknown activity ids in the URL so the public page can say not found,
+  // rather than silently replacing a broken link with the whole catalog.
+  const activity = parsed.activity ?? null;
 
   return {
     ids: nextIds,
@@ -346,6 +341,9 @@ function showRegion(view) {
     : view === VIEW_ACTIVITIES ? 'activities' : view === VIEW_ORGANIZE ? 'organize' : state.course ? 'course' : 'reader';
   syncReadingPaths();
   syncPrimaryNav(view);
+  if (view !== VIEW_ACTIVITIES) learningViews?.activities.destroy();
+  if (view !== VIEW_ORGANIZE) learningViews?.organize.destroy();
+  if (view !== VIEW_ACCOUNT) learningViews?.me.destroy();
 }
 
 function applyRoute(route) {
@@ -471,6 +469,11 @@ async function boot() {
     return;
   }
 
+  if (learningViews) {
+    for (const view of Object.values(learningViews)) view.destroy();
+    learningBoot = null;
+    learningViews = null;
+  }
   state.bootstrap = bootstrap;
   state.bootstrapError = null;
   state.ready = true;
@@ -589,7 +592,8 @@ function enterPageView({ ids, view, hash = '', section = null, course = state.co
   state.routeHash = hash;
   state.pageActivity = view === VIEW_ACTIVITIES ? activity : null;
   state.pageInstance = view === VIEW_ACTIVITIES || view === VIEW_ORGANIZE ? instance : null;
-  state.accountSection = view === VIEW_ACCOUNT && section === 'activity-history' ? section : null;
+  state.accountSection = (view === VIEW_ACCOUNT && section === 'activity-history')
+    || (view === VIEW_ACTIVITIES && section === 'my-activities') ? section : null;
   dismissPreview();
   closeSearch();
   showRegion(view);
@@ -704,7 +708,7 @@ async function renderAccountView(view, { focus = false } = {}) {
 
   if (!demo) {
     els.accountContent.replaceChildren(demoUnavailable());
-    if (view === VIEW_ACCOUNT) await mountMeSection();
+    if (view === VIEW_ACCOUNT) await mountMeSection(token);
     if (focus) focusAccountHeading();
     return;
   }
@@ -717,7 +721,7 @@ async function renderAccountView(view, { focus = false } = {}) {
   els.account.scrollTop = scrollTop;
   // Credentials, roles and qualifications belong to the personal page only.
   if (view === VIEW_ACCOUNT) {
-    await mountMeSection();
+    await mountMeSection(token);
     if (token !== accountRenderToken || state.view !== view) return;
   }
   if (committed && focus) {
@@ -746,41 +750,52 @@ function focusAccountHeading() {
 /* --------------------------------------------------- learning platform UI --- */
 
 /**
- * The learning store and the three page views that use it. Built once, after
- * the runtime account store has been chosen, so guest learning still works
- * when no account store could be opened at all.
+ * Build public views immediately. Guest operations use their own browser store;
+ * only account operations wait for the configured runtime persistence adapter.
  */
 let learningBoot = null;
-let learningContext = null;
 let learningViews = null;
 
 function ensureLearning() {
   if (!learningBoot) {
-    learningBoot = (async () => {
-      if (demoBoot) await demoBoot;
-      learningContext = createLearningContext({ store: demoStore, bootstrap: state.bootstrap });
-      const deps = {
-        learning: learningContext.learning,
-        definitions: learningContext.definitions,
-        accountId: () => demo?.session?.id ?? null,
-        account: () => demo?.session ?? null,
-        announce,
-        openView: (view, options) => goToView(view, options),
-        openNote: (id, heading = null) => navigateFromPane(state.stack.length - 1, id, heading),
-        onChange: () => {
-          syncPrimaryNav(state.view);
-          // Credentials and role changes belong to the personal page; refresh it
-          // when it is the page on screen.
-          if (state.view === VIEW_ACCOUNT) renderAccountView(VIEW_ACCOUNT, { focus: false });
-        },
-      };
-      learningViews = {
-        activities: createActivitiesUi(deps),
-        organize: createOrganizeUi(deps),
-        me: createMeUi(deps),
-      };
-      return learningViews;
-    })();
+    const definitions = publishedDefinitions(state.bootstrap);
+    // Public catalog/preview rendering never waits for config, auth, or storage.
+    // Only persistence methods wait for the chosen runtime adapter.
+    const bootstrap = { activities: definitions };
+    const guest = createLearningContext({ bootstrap }).learning;
+    const persistence = Promise.resolve(demoBoot).then(() =>
+      createLearningContext({ store: demoStore, bootstrap }).learning);
+    const learning = {
+      guestDisclosure: GUEST_LEARNING_DISCLOSURE,
+      getDefinition: id => definitions.find(definition => definition.id === id) ?? null,
+    };
+    for (const method of [
+      'getProfile', 'saveProfile', 'listInstances', 'getInstance', 'getJoinPreview',
+      'createInstance', 'updateInstance', 'joinInstance', 'listParticipations', 'listReviewQueue',
+      'completeInstance', 'verifyParticipation', 'listEvidenceForParticipation', 'importGuest', 'credentialsFor', 'isStaff',
+    ]) learning[method] = (...args) => {
+      const identityFirst = ['getProfile', 'saveProfile', 'importGuest', 'credentialsFor', 'isStaff'].includes(method);
+      const optionsFirst = ['listInstances', 'listParticipations', 'listReviewQueue', 'createInstance'].includes(method);
+      const id = identityFirst ? args[0] : (optionsFirst ? args[0] : args[1])?.accountId;
+      return id ? persistence.then(store => store[method](...args)) : guest[method](...args);
+    };
+    const deps = {
+      learning, definitions,
+      accountId: () => demo?.session?.id ?? null,
+      account: () => demo?.session ?? null,
+      announce,
+      openView: (view, options) => goToView(view, options),
+      openNote: (id, heading = null) => navigateFromPane(state.stack.length - 1, id, heading),
+      // Each region owns its own refresh; re-rendering Me here used to race
+      // its profile save and discard the user's editor state.
+      onChange: () => syncPrimaryNav(state.view),
+    };
+    learningViews = {
+      activities: createActivitiesUi(deps),
+      organize: createOrganizeUi(deps),
+      me: createMeUi(deps),
+    };
+    learningBoot = Promise.resolve(learningViews);
   }
   return learningBoot;
 }
@@ -818,8 +833,10 @@ function focusPageHeading(host) {
 }
 
 /** The identity and credentials section sits directly under the Me heading. */
-async function mountMeSection() {
+async function mountMeSection(token) {
   const { me } = await ensureLearning();
+  if (token !== accountRenderToken || state.view !== VIEW_ACCOUNT) return;
+  els.accountContent.querySelector('.account-me')?.remove();
   const container = document.createElement('div');
   container.className = 'account-me';
   const heading = els.accountContent.querySelector('h1');
@@ -850,7 +867,7 @@ async function renderLearningPage(view, { focus = false } = {}) {
     const views = await ensureLearning();
     if (token !== accountRenderToken || state.view !== view) return;
     if (view === VIEW_ACTIVITIES) {
-      await views.activities.render(host, { activity: state.pageActivity, instance: state.pageInstance });
+      await views.activities.render(host, { activity: state.pageActivity, instance: state.pageInstance, section: state.accountSection });
     } else {
       await views.organize.render(host, { instance: state.pageInstance });
     }
@@ -882,7 +899,8 @@ function demoUnavailable() {
  */
 function goToView(view, { section = null, activity = null, instance = null } = {}) {
   if (!isPageView(view)) return;
-  const target = view === VIEW_ACCOUNT && section === 'activity-history' ? section : null;
+  const target = (view === VIEW_ACCOUNT && section === 'activity-history')
+    || (view === VIEW_ACTIVITIES && section === 'my-activities') ? section : null;
   const nextActivity = view === VIEW_ACTIVITIES ? activity : null;
   const nextInstance = view === VIEW_ACTIVITIES || view === VIEW_ORGANIZE ? instance : null;
   if (state.view === view
@@ -1787,7 +1805,7 @@ function onDocumentClick(event) {  // Leave modified and non-primary clicks to t
     const target = pageLinkTarget(pageLink);
     if (target) {
       event.preventDefault();
-      goToView(target.view, { activity: target.activity, instance: target.instance });
+      goToView(target.view, { activity: target.activity, instance: target.instance, section: target.section });
       return;
     }
   }
@@ -1839,6 +1857,7 @@ function pageLinkTarget(anchor) {
     view,
     activity: url.searchParams.get('activity'),
     instance: url.searchParams.get('instance'),
+    section: url.searchParams.get('section'),
   };
 }
 
@@ -2179,7 +2198,8 @@ function refreshActiveAccountView() {
  */
 async function syncDemoSession() {
   const next = demo?.session?.id ?? null;
-  if (next !== trackedAccountId) {
+  const changed = next !== trackedAccountId;
+  if (changed) {
     tracker?.flush();
     await drainTrackingWrites();
     trackedAccountId = next;
@@ -2189,6 +2209,9 @@ async function syncDemoSession() {
   syncAccountLabel();
   syncAccountNav(state.view);
   refreshActiveAccountView();
+  if (changed && (state.view === VIEW_ACTIVITIES || state.view === VIEW_ORGANIZE)) {
+    renderLearningPage(state.view, { focus: false });
+  }
 }
 
 async function initDemo() {

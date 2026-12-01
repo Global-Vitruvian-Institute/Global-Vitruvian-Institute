@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  filterDefinitions, previewFacts, requirementList,
+  filterDefinitions, previewFacts, requirementList, trackerStatus,
 } from '../reader/public/activities-ui.js';
 
 const SOURCE_PATH = fileURLToPath(new URL('../reader/public/activities-ui.js', import.meta.url));
@@ -119,6 +119,19 @@ test('filtering returns a new array and does not mutate the input', () => {
   assert.notEqual(result, definitions);
   assert.deepEqual(definitions, before);
   assert.deepEqual(ids(definitions), ['beta', 'alpha', 'gamma']);
+});
+
+test('array-valued suitability and qualification filters stay independent', () => {
+  assert.deepEqual(ids(filterDefinitions(definitions, { filters: { suitability: ['adults'] } })), ['alpha']);
+  assert.deepEqual(ids(filterDefinitions(definitions, { filters: { suitability: ['anyone'], participation: ['group'] } })), ['beta']);
+});
+
+test('tracker uses the learner completion, not an organized session state', () => {
+  assert.equal(trackerStatus({ state: 'planned' }, { status: 'verified' }), 'completed');
+  assert.equal(trackerStatus({ state: 'completed' }, { status: 'pending' }), 'active');
+  assert.equal(trackerStatus({ state: 'completed', organizerId: 'synthetic' }), 'active');
+  assert.equal(trackerStatus({ state: 'completed' }, { status: 'changes_requested' }), 'active');
+  assert.equal(trackerStatus({ state: 'planned' }), 'planned');
 });
 
 test('previewFacts labels the taxonomy and humanises ids', () => {

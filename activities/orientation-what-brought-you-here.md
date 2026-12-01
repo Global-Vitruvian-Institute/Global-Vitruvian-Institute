@@ -1,7 +1,7 @@
 ---
 id: "Orientation#what-brought-you-here"
 title: "What brought you here?"
-summary: "The opening reflection from Orientation, listed as a standalone definition with the same stable id."
+summary: "A short reflection on what brings you here and what you hope to learn."
 curriculumIds: ["Orientation"]
 subjectId: null
 formatId: reflection
@@ -39,7 +39,7 @@ A short opening reflection helps a reader name what they hope to find. It is the
 
 ## What to expect
 
-The question and its response field live in [[Orientation]] under the stable id `what-brought-you-here`. This definition does not repeat the question and does not collect a response. Answering is optional and can be skipped.
+A few quiet minutes with the opening question in [[Orientation]]. Consider it privately, or save a response if you wish. There is no right answer, and writing anything down is optional.
 
 ## Materials
 
@@ -49,7 +49,7 @@ The question and its response field live in [[Orientation]] under the stable id 
 
 1. Open [[Orientation]] and find the prompt **What brought you here?**
 2. Read the question there and answer privately if you wish.
-3. Keep, edit or delete any saved response as you prefer.
+3. Keep your response private, or use the optional reflection field when recording completion.
 
 ## Completion
 

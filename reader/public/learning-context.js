@@ -2,22 +2,19 @@
  * learning-context.js — one place where the published catalog meets persistence.
  *
  * The definitions a reader sees come from the build (`bootstrap.activities`),
- * which is rendered from `activities/*.md`. When a build publishes no catalog
- * (a fixture vault, or a deployment without activity Markdown) the built-in
- * catalog from `learning-model.js` keeps the page meaningful.
+ * which is rendered from `activities/*.md`. An empty catalog stays empty;
+ * neither the browser nor the database invents a second set of definitions.
  *
  * The learning store is created over whatever account store boot chose. A
  * signed-out guest needs no account store at all, so the catalog still works
  * when Supabase is unavailable.
  */
 import { createLearningStore } from './learning-store.js';
-import { LEARNING_DEFINITIONS } from './learning-model.js';
 
-/** The catalog to publish: the built Markdown catalog, else the built-in one. */
+/** The only catalog is the validated, build-published Markdown catalog. */
 export function publishedDefinitions(bootstrap) {
   const activities = bootstrap?.activities;
-  if (Array.isArray(activities) && activities.length > 0) return activities;
-  return LEARNING_DEFINITIONS;
+  return Array.isArray(activities) ? activities : [];
 }
 
 /** Local storage, or null when the browser refuses it. */

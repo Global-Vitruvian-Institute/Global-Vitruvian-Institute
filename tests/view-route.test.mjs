@@ -213,6 +213,20 @@ test('invalid sections are removed, including valid sections on other regions', 
   }
 });
 
+test('activity tracker, definition and instance URLs round-trip separately from reading state', () => {
+  for (const options of [
+    { section: 'my-activities' }, { activity: 'Orientation#what-brought-you-here' }, { instance: 'synthetic:instance' },
+  ]) {
+    const query = buildRouteQuery({ ids: ['Orientation'], course: true, hash: 'reading-position', view: 'activities', ...options });
+    const [search, hash] = query.split('#');
+    const parsed = parseViewRoute(search, hash);
+    assert.equal(parsed.course, true);
+    assert.equal(parsed.hash, 'reading-position');
+    for (const [key, value] of Object.entries(options)) assert.equal(parsed[key], value);
+  }
+  assert.equal(parseViewRoute('?view=organize&section=my-activities').section, null);
+});
+
 test('the query is relative, so a project subpath needs no server route', () => {
   // Nothing here begins with `/`: the caller prefixes `./`, which is what keeps
   // `https://host/vitruvian/` working without a server-side account path.
