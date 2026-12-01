@@ -141,7 +141,7 @@ function definitionList(rows) {
 /* --------------------------------------------- loading shell and scholarship --- */
 
 /** The heading each account region carries, shared with the loading shell. */
-const VIEW_HEADINGS = Object.freeze({ account: 'User', settings: 'Settings', admin: 'Admin' });
+const VIEW_HEADINGS = Object.freeze({ account: 'Me', settings: 'Settings', admin: 'Admin' });
 
 function viewHeading(view) {
   return VIEW_HEADINGS[view] ?? VIEW_HEADINGS.account;
@@ -902,7 +902,7 @@ export function createDemoUi({
     mergeFailure = kept ? { kept, accountId: account.id } : null;
     if (merged || kept) notifyChange();
     if (merged) announce(`${merged} saved ${merged === 1 ? 'activity' : 'activities'} added to your account.`);
-    if (kept) announce('Some responses are still on this device. Try again from User to finish moving them to your account.');
+    if (kept) announce('Some responses are still on this device. Try again from Me to finish moving them to your account.');
     return { merged, kept };
   }
 
@@ -1304,7 +1304,7 @@ export function createDemoUi({
 
   function buildAccountView(article, data, generation) {
     const fragment = document.createDocumentFragment();
-    fragment.append(el('h1', 'demo-title', 'User'));
+    fragment.append(el('h1', 'demo-title', 'Me'));
 
     const guest = !session;
     const records = guest ? unclaimedGuestEntries() : data.submissions;
@@ -1605,7 +1605,7 @@ export function createDemoUi({
     if (!session || !canReview(session)) {
       fragment.append(el('p', 'demo-caption', remote
         ? 'Sign in with a reviewer or admin account to review submissions.'
-        : `Sign in as ${DEMO_ADMIN_EMAIL} from User to review submissions.`));
+        : `Sign in as ${DEMO_ADMIN_EMAIL} from Me to review submissions.`));
       if (!remote) fragment.append(el('p', 'demo-note', disclosureText()));
       return fragment;
     }

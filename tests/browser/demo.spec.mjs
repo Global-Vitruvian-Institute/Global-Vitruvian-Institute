@@ -42,7 +42,7 @@ const TINY_PNG = Buffer.from(
   'base64',
 );
 
-const ACCOUNT_TITLES = { account: 'User', settings: 'Settings', admin: 'Admin' };
+const ACCOUNT_TITLES = { account: 'Me', settings: 'Settings', admin: 'Admin' };
 
 if (!playwright) {
   test('browser tests need Playwright', { skip: 'Playwright was not found; set PLAYWRIGHT_MODULE to playwright/index.mjs' }, () => {});
@@ -446,8 +446,8 @@ async function waitForAccountView(page, view = 'account') {
 /** Open an account view through the header entry and the region's own nav. */
 async function goToView(page, view = 'account') {
   if (!(await accountRegion(page).isVisible())) {
-    // The gear is stable while a restored session hides the guest Log in
-    // button asynchronously. Account-specific tests cover Log in separately.
+    // The gear is stable while a restored session loads asynchronously.
+    // Account-specific tests cover the header's Me entry separately.
     await page.click('#settings-button');
     await accountRegion(page).waitFor();
   }
@@ -494,7 +494,7 @@ async function assertUserSkeleton(page) {
   const loading = accountBody(page).locator('.account-loading');
   await loading.waitFor();
   assert.equal(await loading.getAttribute('aria-busy'), 'true');
-  assert.equal(await loading.locator('h1').textContent(), 'User');
+  assert.equal(await loading.locator('h1').textContent(), 'Me');
   assert.deepEqual(await loading.locator('h2').allTextContents(), [
     'Your collection', 'Activity history', 'Pinned portfolio', 'Your reading', 'Vitruvian scholarship',
   ]);
@@ -1015,7 +1015,7 @@ test('User is a full-page account region, not a pane in the stack', { skip: !pla
     // The reading query parameters survive; `view` is the only addition.
     assert.equal(await currentView(page), 'account');
     assert.match(page.url(), /note=Base(%20|\+)Note/);
-    assert.equal((await body.locator('h1.demo-title').textContent()).trim(), 'User');
+    assert.equal((await body.locator('h1.demo-title').textContent()).trim(), 'Me');
     assert.match(await body.textContent(), /Insecure local-only demo/);
     assert.match(await body.textContent(), /no server, no real authentication and no email/);
 
@@ -1798,7 +1798,7 @@ test('only the exposed region is focusable, and a view change moves focus to its
     // Opening a view moves focus to its heading.
     await page.click('#login-link');
     await page.waitForFunction(() =>
-      document.activeElement?.tagName === 'H1' && document.activeElement.textContent.trim() === 'User');
+      document.activeElement?.tagName === 'H1' && document.activeElement.textContent.trim() === 'Me');
 
     // In the account region the reader's own controls are not focusable.
     assert.equal(await stack(page).isVisible(), false);
@@ -3456,6 +3456,231 @@ test('the mobile layout keeps the header and both regions usable', { skip: !play
     await goToView(page, 'account');
     await completeSignIn(body, 'phone@example.com');
     await body.locator('.demo-facts').waitFor();
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+/* ------------------------------------------------ learning platform pages ---
+ *
+ * The catalog and every activity preview are public: they render for a guest,
+ * with no account and no backend. A guest can start, plan and complete a
+ * self-report activity, and the record stays in this browser until sign-in.
+ * Organizing needs the educator/organizer account type, which an account may
+ * select for itself today.
+ */
+
+const activitiesRegion = (page) => page.locator('#activities');
+const activitiesBody = (page) => page.locator('#activities-content');
+const organizeRegion = (page) => page.locator('#organize');
+const organizeBody = (page) => page.locator('#organize-content');
+
+/** The header (or the phone row) section link, then the rendered page. */
+async function goToSection(page, section) {
+  await page.locator(`[data-section="${section}"]:visible`).first().click();
+  await page.waitForFunction((expected) => {
+    return (new URL(location.href).searchParams.get('view') ?? 'reader') === expected;
+  }, section === 'reader' ? 'reader' : section);
+}
+
+async function waitForActivities(page, { activity = null, instance = null } = {}) {
+  await activitiesRegion(page).waitFor();
+  await page.waitForFunction(() => {
+    const heading = document.querySelector('#activities-content h1');
+    return Boolean(heading) && heading.textContent.trim() === 'Activities'
+      && !document.querySelector('#activities-content .page-loading');
+  });
+  if (activity) {
+    await activitiesBody(page).locator('.activity-preview-body').waitFor();
+  }
+  if (instance) {
+    await activitiesBody(page).locator('form.activity-form').waitFor();
+  }
+  return activitiesBody(page);
+}
+
+async function waitForOrganize(page) {
+  await organizeRegion(page).waitFor();
+  await page.waitForFunction(() => {
+    const heading = document.querySelector('#organize-content h1');
+    return Boolean(heading) && heading.textContent.trim() === 'Organize'
+      && !document.querySelector('#organize-content .page-loading');
+  });
+  return organizeBody(page);
+}
+
+test('the activity catalog and every preview are public, and examples cannot start', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?view=activities' });
+  try {
+    const body = await waitForActivities(page);
+    assert.equal(await activitiesRegion(page).isVisible(), true);
+    assert.equal(await stack(page).isVisible(), false);
+    // Nothing here waits on an account: the catalog is readable signed out.
+    assert.equal(await body.locator('.activity-card').count() >= 6, true);
+    assert.match(await body.textContent(), /Examples and templates/);
+    assert.equal(await body.locator('.activity-card-title').first().getAttribute('href'), './?view=activities&activity=Breath');
+
+    // A definition's preview renders its own Markdown body, its facts and its
+    // start controls, without leaving the catalog.
+    await body.locator('.activity-card-title', { hasText: 'Listening exchange' }).click();
+    await waitForActivities(page, { activity: 'listening-exchange' });
+    assert.equal(await currentView(page), 'activities');
+    assert.match(page.url(), /activity=listening-exchange/);
+    assert.match(await activitiesBody(page).locator('.activity-preview-body').innerText(), /Purpose/);
+    assert.match(await activitiesBody(page).locator('.page-facts').innerText(), /Peer to peer/);
+    assert.equal(await activitiesBody(page).getByRole('button', { name: 'Start now' }).count(), 1);
+
+    // An example is readable and clearly marked, with no start control.
+    await page.goto('/?view=activities&activity=vitruvian-field-visit');
+    await waitForActivities(page, { activity: 'vitruvian-field-visit' });
+    const preview = activitiesBody(page);
+    assert.match(await preview.locator('.activity-preview-body').innerText(), /Template only/i);
+    assert.equal(await preview.getByRole('button', { name: 'Start now' }).count(), 0);
+    assert.equal(await preview.getByRole('button', { name: 'Plan for later' }).count(), 0);
+    assert.match(await preview.innerText(), /cannot be started/);
+
+    // Returning to the notes keeps the reading stack that was already there.
+    assert.equal(await paneCount(page), 1);
+    await page.locator('#activities-back').click();
+    await waitForNote(page);
+    assert.equal(await stack(page).isVisible(), true);
+    assert.equal(await activitiesRegion(page).isVisible(), false);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a guest starts, completes and keeps an activity record in this browser', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?view=activities&activity=Breath' });
+  try {
+    await waitForActivities(page, { activity: 'Breath' });
+    await activitiesBody(page).getByRole('button', { name: 'Start now' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('#activities-content .activity-instance').length >= 1);
+    assert.match(await activitiesBody(page).locator('.activity-instance').first().innerText(), /Active/);
+    // Starting is a guest record, so nothing was sent anywhere and the reader's
+    // own activity log is untouched.
+    assert.equal(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('vitruvian.learning.guest')).instances).length), 1);
+
+    // The instance keeps the preview in place and offers the completion form.
+    await activitiesBody(page).getByRole('button', { name: 'Open' }).first().click();
+    await waitForActivities(page, { instance: true });
+    await activitiesBody(page).locator('textarea[id^="activity-reflection"]').fill('Attention wandered to the day, then returned to the breath.');
+    await activitiesBody(page).getByRole('button', { name: 'Save completion' }).click();
+    await page.waitForFunction(() => (document.getElementById('status')?.textContent ?? '').includes('Completion saved'));
+    assert.equal(await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('vitruvian.learning.guest')).participations).length), 1);
+
+    // The record survives a reload, and Me derives a credential from it.
+    await page.reload();
+    await waitForActivities(page, { instance: true });
+    assert.match(await activitiesBody(page).innerText(), /Completed/);
+    await goToSection(page, 'reader');
+    await waitForNote(page);
+    await page.click('#login-link');
+    await waitForAccountView(page, 'account');
+    const identity = accountBody(page).locator('.me-credentials');
+    await identity.waitFor();
+    assert.match(await identity.innerText(), /Breath/);
+    assert.match(await identity.innerText(), /Completed 1/);
+    assert.match(await accountBody(page).locator('.me-activity-summary').innerText(), /1 active instance/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('an activity link in a note opens the public catalog without reloading the reader', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?note=Activities' });
+  try {
+    await waitForNote(page, 'Activities');
+    const panesBefore = await paneCount(page);
+    await lastPane(page).locator('a[href*="view=activities"]').first().click();
+    await waitForActivities(page);
+    assert.equal(await currentView(page), 'activities');
+    assert.match(page.url(), /activity=/);
+    assert.equal(await paneCount(page), panesBefore, 'the reading stack is kept, not rebuilt');
+    assert.equal(await stack(page).isVisible(), false);
+
+    // Return restores the note that was open, with its place in the row.
+    await page.locator('#activities-back').click();
+    await waitForNote(page);
+    assert.equal(await currentView(page), 'reader');
+    assert.equal(await paneCount(page), panesBefore);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('the organizer workspace explains the roles, and a self-selected organizer plans an instance', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?view=organize' });
+  try {
+    // A guest sees what organizing would offer and the read-only templates,
+    // never a create form and never a login wall over the explanation.
+    const guestBody = await waitForOrganize(page);
+    assert.match(await guestBody.innerText(), /Guest organizing is not offered/);
+    assert.match(await guestBody.innerText(), /Templates and examples/);
+    assert.equal(await guestBody.locator('#organize-definition').count(), 0);
+
+    // A local account may select the educator/organizer type for itself.
+    await signInFromAccount(page, 'organizer@example.com');
+    await goToSection(page, 'organize');
+    const body = await waitForOrganize(page);
+    await body.locator('#organize-account-type').selectOption('educator-organizer');
+    await body.getByRole('button', { name: 'Save account type and roles' }).click();
+    await page.waitForFunction(() => (document.getElementById('status')?.textContent ?? '').includes('Account type and roles saved'));
+    await body.locator('#organize-definition').waitFor();
+    await body.locator('#organize-definition').selectOption('listening-exchange');
+    await body.locator('#organize-instance-state').selectOption('planned');
+    await body.getByRole('button', { name: 'Create instance' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('#organize-content .organize-row').length >= 1);
+    assert.match(await body.locator('.organize-list').innerText(), /Listening exchange/);
+    assert.match(await body.locator('.organize-list').innerText(), /Planned/);
+
+    // The same instance is the participant's own planned activity.
+    await goToSection(page, 'activities');
+    const activities = await waitForActivities(page);
+    await activities.locator('.activity-instance').first().waitFor();
+    assert.match(await activities.locator('.activity-instance').first().innerText(), /Listening exchange/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('an organizer records and verifies a completion on an instance they run', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage({ url: '/?view=organize' });
+  try {
+    await signInFromAccount(page, 'verifier@example.com');
+    await goToSection(page, 'organize');
+    const body = await waitForOrganize(page);
+    await body.locator('#organize-account-type').selectOption('educator-organizer');
+    await body.getByRole('button', { name: 'Save account type and roles' }).click();
+    await page.waitForFunction(() => (document.getElementById('status')?.textContent ?? '').includes('Account type and roles saved'));
+    await body.locator('#organize-definition').waitFor();
+    await body.locator('#organize-definition').selectOption('listening-exchange');
+    await body.getByRole('button', { name: 'Create instance' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('#organize-content .organize-row').length >= 1);
+
+    // Record a completion as the participant, then verify it as the organizer.
+    await body.locator('.organize-row').first().getByRole('button', { name: 'Open' }).click();
+    await waitForOrganize(page);
+    await body.locator('textarea[id^="activity-reflection"]').fill('We took both roles and compared notes.');
+    await body.getByRole('button', { name: 'Save completion' }).click();
+    await page.waitForFunction(() => (document.getElementById('status')?.textContent ?? '').includes('Completion saved'));
+
+    await body.locator('form.activity-form').waitFor();
+    await body.locator('textarea[id^="activity-feedback"]').fill('Both roles taken; record kept.');
+    await body.getByRole('button', { name: 'Verify' }).click();
+    await page.waitForFunction(() => (document.getElementById('status')?.textContent ?? '').includes('Verified'));
+    assert.match(await body.innerText(), /Verified/);
+
+    // The credential follows the participation, not the organizer's view.
+    await page.click('#login-link');
+    await waitForAccountView(page, 'account');
+    await accountBody(page).locator('.me-credentials').waitFor();
+    assert.match(await accountBody(page).locator('.me-credentials').innerText(), /Verified 1/);
     assert.deepEqual(errors, []);
   } finally {
     await context.close();

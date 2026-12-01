@@ -587,7 +587,10 @@ export function createLearningStore({
       requireLearning(method !== 'evidence', 'Sign in to submit evidence; guest records cannot upload files.', 'FORBIDDEN');
     }
 
-    if (remote) {
+    // A guest's completion never touches the account backend, even when this
+    // deployment has one: it belongs to the browser-local guest record and is
+    // imported explicitly on sign-in.
+    if (remote && !scope.guest) {
       let submissionId = params.submissionId ?? null;
       if (method === 'evidence' && !submissionId) {
         requireLearning(Array.isArray(params.evidence) && params.evidence.length > 0, 'Attach evidence or link an existing submission.', 'VALIDATION');

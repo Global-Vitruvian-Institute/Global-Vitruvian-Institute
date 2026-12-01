@@ -22,15 +22,22 @@ import { fetchStatic as fetch } from './static-api.js';
 import { wikipediaArticle } from './wikipedia.js';
 import { designPaneLayout, designContextRequest, designContextHeading } from './design-context.js';
 import { loadRuntimeStore } from './store-config.js';
+import { createLearningContext } from './learning-context.js';
+import { createActivitiesUi } from './activities-ui.js';
+import { createOrganizeUi } from './organize-ui.js';
+import { createMeUi } from './me-ui.js';
 import { createAccountLoadingView, createDemoUi } from './demo-ui.js';
 import { createReadingTracker } from './demo-tracking.js';
 import { demoPaneLabel, isDemoPaneId } from './demo-model.js';
 import {
   buildRouteQuery,
   isAccountView,
+  isPageView,
   parseViewRoute,
   VIEW_ACCOUNT,
+  VIEW_ACTIVITIES,
   VIEW_ADMIN,
+  VIEW_ORGANIZE,
   VIEW_READER,
   VIEW_SETTINGS,
 } from './view-route.js';
@@ -39,7 +46,9 @@ import { currentReadingMode, initReadingMode, setReadingMode } from './reading.j
 
 /** The page title for each region; the reader's own title is the note's. */
 const VIEW_TITLES = Object.freeze({
-  [VIEW_ACCOUNT]: 'User',
+  [VIEW_ACTIVITIES]: 'Activities',
+  [VIEW_ORGANIZE]: 'Organize',
+  [VIEW_ACCOUNT]: 'Me',
   [VIEW_SETTINGS]: 'Settings',
   [VIEW_ADMIN]: 'Admin',
 });
@@ -55,6 +64,14 @@ const els = {
   course: document.getElementById('course'),
   courseLink: document.getElementById('course-link'),
   exploreLink: document.getElementById('explore-link'),
+  readingPaths: document.querySelector('.reading-paths'),
+  navLearn: document.getElementById('nav-learn'),
+  navActivities: document.getElementById('nav-activities'),
+  navOrganize: document.getElementById('nav-organize'),
+  activities: document.getElementById('activities'),
+  activitiesContent: document.getElementById('activities-content'),
+  organize: document.getElementById('organize'),
+  organizeContent: document.getElementById('organize-content'),
   account: document.getElementById('account'),
   accountContent: document.getElementById('account-content'),
   accountBack: document.getElementById('account-back'),
@@ -78,8 +95,11 @@ const state = {
   bootstrapError: null,
   stack: [],
   panes: [],
-  /** Which page region is exposed: the reading stack or an account view. */
+  /** Which page region is exposed: the reading stack or a whole page. */
   view: VIEW_READER,
+  /** The definition a page previews, and the instance it shows, if any. */
+  pageActivity: null,
+  pageInstance: null,
   /** Course and Explore are presentations of the same published notes. */
   course: false,
   courseScrollTop: 0,
@@ -195,8 +215,8 @@ function noteHref(id) {
  * reading URL however it was reached. Everything is relative to the current
  * page, which is what keeps the static build working under a project subpath.
  */
-function stackHref(ids, { view = VIEW_READER, hash = '', section = null, course = state.course } = {}) {
-  return `./${buildRouteQuery({ ids: ids.filter(isValidPaneId), view, hash, section, course })}`;
+function stackHref(ids, { view = VIEW_READER, hash = '', section = null, course = state.course, activity = null, instance = null } = {}) {
+  return `./${buildRouteQuery({ ids: ids.filter(isValidPaneId), view, hash, section, course, activity, instance })}`;
 }
 
 function courseNoteIds() {
@@ -242,12 +262,24 @@ function routeFromUrl() {
     needsReplace = true;
   }
 
+  // An activity id only narrows a page. When the published catalog is known and
+  // does not contain it, the URL is rewritten without it rather than carried.
+  const published = state.bootstrap?.activities;
+  const known = Array.isArray(published) && published.length ? new Set(published.map(entry => entry.id)) : null;
+  let activity = parsed.activity ?? null;
+  if (activity && known && !known.has(activity)) {
+    activity = null;
+    needsReplace = true;
+  }
+
   return {
     ids: nextIds,
     view: parsed.view,
     hash: safeDecode(parsed.hash),
     section: parsed.section,
     course,
+    activity,
+    instance: parsed.instance ?? null,
     needsReplace,
     // Only the reader has nothing to show for an empty vault; an account view
     // still explains itself.
@@ -260,12 +292,12 @@ function routeFromUrl() {
  * write (a SecurityError for a URL it reads as another origin, for instance);
  * the caller must then put its state back so the DOM and the URL still agree.
  */
-function writeRouteUrl(ids, { view = VIEW_READER, hash = '', section = null, course = state.course, replace = false } = {}) {
+function writeRouteUrl(ids, { view = VIEW_READER, hash = '', section = null, course = state.course, activity = null, instance = null, replace = false } = {}) {
   // Never write a URL that does not describe the whole route: a caller that
   // hands us a junk id gets a refusal (and restores its state) instead of a
   // silently shorter URL that disagrees with what is on screen.
   if (!ids.every(isValidPaneId)) return false;
-  const href = stackHref(ids, { view, hash, section, course });
+  const href = stackHref(ids, { view, hash, section, course, activity, instance });
   try {
     if (replace) window.history.replaceState(null, '', href);
     else window.history.pushState(null, '', href);
@@ -282,7 +314,15 @@ function reconcileRoute() {
     // Best effort: if the browser refuses even this same-origin replace, the
     // valid route is still what gets rendered, so nothing is built from a junk
     // id; the stale segment simply stays in the address bar.
-    writeRouteUrl(route.ids, { view: route.view, hash: route.hash, section: route.section, course: route.course, replace: true });
+    writeRouteUrl(route.ids, {
+      view: route.view,
+      hash: route.hash,
+      section: route.section,
+      course: route.course,
+      activity: route.activity,
+      instance: route.instance,
+      replace: true,
+    });
   }
   applyRoute(route);
 }
@@ -291,14 +331,21 @@ function sameIds(a, b) {
   return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
-/** Expose exactly one main region. The other keeps its DOM and is not focusable. */
+/** Expose exactly one main region. The others keep their DOM and are not focusable. */
 function showRegion(view) {
+  const reader = !isPageView(view);
   const account = isAccountView(view);
-  els.stack.hidden = account || state.course;
-  els.course.hidden = account || !state.course;
+  els.stack.hidden = !reader || state.course;
+  els.course.hidden = !reader || !state.course;
   els.account.hidden = !account;
-  document.body.dataset.region = account ? 'account' : state.course ? 'course' : 'reader';
+  els.activities.hidden = view !== VIEW_ACTIVITIES;
+  els.organize.hidden = view !== VIEW_ORGANIZE;
+  if (els.readingPaths) els.readingPaths.hidden = !reader;
+  document.body.dataset.region = account
+    ? 'account'
+    : view === VIEW_ACTIVITIES ? 'activities' : view === VIEW_ORGANIZE ? 'organize' : state.course ? 'course' : 'reader';
   syncReadingPaths();
+  syncPrimaryNav(view);
 }
 
 function applyRoute(route) {
@@ -313,8 +360,8 @@ function applyRoute(route) {
     else renderEmptyVault();
     return;
   }
-  if (isAccountView(route.view)) {
-    enterAccountView(route);
+  if (isPageView(route.view)) {
+    enterPageView(route);
     return;
   }
   if (route.course) enterCourseView(route);
@@ -520,8 +567,8 @@ function enterReaderView({ ids, hash = '', heading = null, focusElement = false,
   renderStack({ focusElement, focusIndex, heading, hash, animate });
 }
 
-/** Show an account region, leaving the reading stack's DOM untouched. */
-function enterAccountView({ ids, view, hash = '', section = null, course = state.course }) {
+/** Show a whole page region, leaving the reading stack's DOM untouched. */
+function enterPageView({ ids, view, hash = '', section = null, course = state.course, activity = null, instance = null }) {
   ++courseNavigationToken;
   if (state.view === VIEW_READER) {
     if (state.course) state.courseScrollTop = courseReader?.capture() ?? 0;
@@ -533,20 +580,24 @@ function enterAccountView({ ids, view, hash = '', section = null, course = state
       if (sheet) sheetVisibility.delete(sheet);
     }
   }
+  // Evidence preview URLs belong to the account page and must not outlive it.
+  if (isAccountView(state.view) && !isAccountView(view)) demo?.releasePane(els.accountContent);
 
   state.view = view;
   state.course = course;
   state.stack = ids;
   state.routeHash = hash;
+  state.pageActivity = view === VIEW_ACTIVITIES ? activity : null;
+  state.pageInstance = view === VIEW_ACTIVITIES || view === VIEW_ORGANIZE ? instance : null;
   state.accountSection = view === VIEW_ACCOUNT && section === 'activity-history' ? section : null;
   dismissPreview();
   closeSearch();
   showRegion(view);
   // A hidden reader is not being read, and no geometry pass may pick a pane
-  // back up behind the account page.
+  // back up behind a page.
   tracker?.setActiveNote(null);
   syncTrackingPause();
-  renderAccountView(view, { focus: true });
+  renderPageView(view, { focus: true });
 }
 
 function captureReaderPosition() {
@@ -589,12 +640,34 @@ function scrollLastPaneToHash(hash) {
 let accountRenderToken = 0;
 
 /**
- * One quiet entry to the account page. The page itself carries the session,
- * portfolio and settings; the header does not try to be an identity badge.
+ * One quiet entry to the personal page, signed in or not: the page itself
+ * carries the session, portfolio, credentials and settings.
  */
 function syncAccountLabel() {
-  // A guest gets one quiet way in. The gear is the settings tab itself.
-  els.login.hidden = Boolean(demo?.session);
+  els.login.textContent = 'Me';
+}
+
+/**
+ * Keep the three section links in step with the region on screen and with the
+ * reading stack they would return to. Learn keeps the Course/Explore choice;
+ * the learning pages keep the reading query parameters untouched.
+ */
+function syncPrimaryNav(view) {
+  const reader = !isPageView(view);
+  const entries = {
+    reader: [reader, stackHref(state.stack, { view: VIEW_READER, hash: state.routeHash, course: state.course })],
+    activities: [view === VIEW_ACTIVITIES, stackHref(state.stack, { view: VIEW_ACTIVITIES, hash: state.routeHash })],
+    organize: [view === VIEW_ORGANIZE, stackHref(state.stack, { view: VIEW_ORGANIZE, hash: state.routeHash })],
+  };
+  // The header row and the phone's second row carry the same three links.
+  for (const link of document.querySelectorAll('[data-section]')) {
+    const entry = entries[link.dataset.section];
+    if (!entry) continue;
+    const [current, href] = entry;
+    link.href = href;
+    if (current) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
 }
 
 function syncAccountNav(view) {
@@ -631,6 +704,7 @@ async function renderAccountView(view, { focus = false } = {}) {
 
   if (!demo) {
     els.accountContent.replaceChildren(demoUnavailable());
+    if (view === VIEW_ACCOUNT) await mountMeSection();
     if (focus) focusAccountHeading();
     return;
   }
@@ -641,6 +715,11 @@ async function renderAccountView(view, { focus = false } = {}) {
   if (token !== accountRenderToken || state.view !== view) return;
   // A refresh after a pin or a review must not move the reader's place.
   els.account.scrollTop = scrollTop;
+  // Credentials, roles and qualifications belong to the personal page only.
+  if (view === VIEW_ACCOUNT) {
+    await mountMeSection();
+    if (token !== accountRenderToken || state.view !== view) return;
+  }
   if (committed && focus) {
     const historyHeading = state.accountSection === 'activity-history'
       ? els.accountContent.querySelector('#activity-history h2')
@@ -664,6 +743,126 @@ function focusAccountHeading() {
   els.accountContent.focus({ preventScroll: true });
 }
 
+/* --------------------------------------------------- learning platform UI --- */
+
+/**
+ * The learning store and the three page views that use it. Built once, after
+ * the runtime account store has been chosen, so guest learning still works
+ * when no account store could be opened at all.
+ */
+let learningBoot = null;
+let learningContext = null;
+let learningViews = null;
+
+function ensureLearning() {
+  if (!learningBoot) {
+    learningBoot = (async () => {
+      if (demoBoot) await demoBoot;
+      learningContext = createLearningContext({ store: demoStore, bootstrap: state.bootstrap });
+      const deps = {
+        learning: learningContext.learning,
+        definitions: learningContext.definitions,
+        accountId: () => demo?.session?.id ?? null,
+        account: () => demo?.session ?? null,
+        announce,
+        openView: (view, options) => goToView(view, options),
+        openNote: (id, heading = null) => navigateFromPane(state.stack.length - 1, id, heading),
+        onChange: () => {
+          syncPrimaryNav(state.view);
+          // Credentials and role changes belong to the personal page; refresh it
+          // when it is the page on screen.
+          if (state.view === VIEW_ACCOUNT) renderAccountView(VIEW_ACCOUNT, { focus: false });
+        },
+      };
+      learningViews = {
+        activities: createActivitiesUi(deps),
+        organize: createOrganizeUi(deps),
+        me: createMeUi(deps),
+      };
+      return learningViews;
+    })();
+  }
+  return learningBoot;
+}
+
+/** A quiet loading line for a page region, before its module renders. */
+function pageLoading(text) {
+  const node = document.createElement('p');
+  node.className = 'page-loading';
+  node.textContent = text;
+  return node;
+}
+
+/** A page region's failure, stated plainly and never thrown further. */
+function pageFailure(error) {
+  const wrap = document.createElement('div');
+  wrap.className = 'page-failure';
+  const heading = document.createElement('h1');
+  heading.className = 'page-title';
+  heading.textContent = 'This page could not load';
+  const message = document.createElement('p');
+  message.className = 'page-caption';
+  message.textContent = error?.message || 'Something went wrong while loading this page.';
+  wrap.append(heading, message);
+  return wrap;
+}
+
+function focusPageHeading(host) {
+  const heading = host.querySelector('h1');
+  if (heading) {
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+    return;
+  }
+  host.focus({ preventScroll: true });
+}
+
+/** The identity and credentials section sits directly under the Me heading. */
+async function mountMeSection() {
+  const { me } = await ensureLearning();
+  const container = document.createElement('div');
+  container.className = 'account-me';
+  const heading = els.accountContent.querySelector('h1');
+  if (heading) heading.after(container);
+  else els.accountContent.prepend(container);
+  await me.mount(container);
+}
+
+/** Show the region the route names: the reader, a learning page, or the account. */
+function renderPageView(view, { focus = false } = {}) {
+  if (view === VIEW_ACTIVITIES || view === VIEW_ORGANIZE) return renderLearningPage(view, { focus });
+  return renderAccountView(view, { focus });
+}
+
+/** The public catalog and the organizer workspace are their own whole pages. */
+async function renderLearningPage(view, { focus = false } = {}) {
+  const token = ++accountRenderToken;
+  state.view = view;
+  syncPrimaryNav(view);
+  document.title = `${VIEW_TITLES[view] ?? 'Activities'} · ${appTitle()}`;
+  const host = view === VIEW_ACTIVITIES ? els.activitiesContent : els.organizeContent;
+  const region = view === VIEW_ACTIVITIES ? els.activities : els.organize;
+  const scrollTop = region.scrollTop;
+  host.replaceChildren(pageLoading(view === VIEW_ACTIVITIES
+    ? 'Loading activities…'
+    : 'Loading the organizer workspace…'));
+  try {
+    const views = await ensureLearning();
+    if (token !== accountRenderToken || state.view !== view) return;
+    if (view === VIEW_ACTIVITIES) {
+      await views.activities.render(host, { activity: state.pageActivity, instance: state.pageInstance });
+    } else {
+      await views.organize.render(host, { instance: state.pageInstance });
+    }
+  } catch (error) {
+    if (token !== accountRenderToken || state.view !== view) return;
+    host.replaceChildren(pageFailure(error));
+  }
+  if (token !== accountRenderToken || state.view !== view) return;
+  region.scrollTop = scrollTop;
+  if (focus) focusPageHeading(host);
+}
+
 function demoUnavailable() {
   const wrap = document.createElement('div');
   wrap.className = 'demo-failure';
@@ -678,20 +877,27 @@ function demoUnavailable() {
 }
 
 /**
- * Switch to a full-page account region. The reading query parameters and the
- * hash are preserved, so "Return to notes" only has to remove `view`.
+ * Switch to a whole page region. The reading query parameters and the hash are
+ * preserved, so "Return to notes" only has to remove `view`.
  */
-function goToView(view, { section = null } = {}) {
-  if (!isAccountView(view)) return;
+function goToView(view, { section = null, activity = null, instance = null } = {}) {
+  if (!isPageView(view)) return;
   const target = view === VIEW_ACCOUNT && section === 'activity-history' ? section : null;
-  if (state.view === view && state.accountSection === target) {
+  const nextActivity = view === VIEW_ACTIVITIES ? activity : null;
+  const nextInstance = view === VIEW_ACTIVITIES || view === VIEW_ORGANIZE ? instance : null;
+  if (state.view === view
+    && state.accountSection === target
+    && state.pageActivity === nextActivity
+    && state.pageInstance === nextInstance) {
     // Already there: refreshing is not a navigation, so no history entry.
-    renderAccountView(view, { focus: Boolean(target) });
+    renderPageView(view, { focus: Boolean(target || nextActivity || nextInstance) });
     return;
   }
   const hash = state.routeHash ?? '';
-  if (!writeRouteUrl(state.stack, { view, hash, section: target })) return;
-  enterAccountView({ ids: state.stack, view, hash, section: target });
+  if (!writeRouteUrl(state.stack, { view, hash, section: target, activity: nextActivity, instance: nextInstance })) return;
+  enterPageView({
+    ids: state.stack, view, hash, section: target, activity: nextActivity, instance: nextInstance,
+  });
 }
 
 function goToReader() {
@@ -1286,8 +1492,8 @@ function updateCovered() {
   // While an account region is showing, the reading row is hidden: it is not
   // being read, and every pane reports a zero rectangle. Nothing here may pick
   // a pane back up behind the account page.
-  if (isAccountView(state.view) || state.course) {
-    if (isAccountView(state.view)) tracker?.setActiveNote(null);
+  if (isPageView(state.view) || state.course) {
+    if (isPageView(state.view)) tracker?.setActiveNote(null);
     return;
   }
 
@@ -1509,8 +1715,7 @@ function goHome() {
   enterReaderView({ ids: [defaultId], focusElement: true, animate: true });
 }
 
-function onDocumentClick(event) {
-  // Leave modified and non-primary clicks to the browser so "open in new tab"
+function onDocumentClick(event) {  // Leave modified and non-primary clicks to the browser so "open in new tab"
   // still receives the canonical single-note URL from the href.
   if (
     event.defaultPrevented ||
@@ -1564,6 +1769,29 @@ function onDocumentClick(event) {
     return;
   }
 
+  // The header's section links. Learn returns to the reading stack; the two
+  // learning pages are whole pages of their own.
+  const sectionLink = event.target.closest('[data-section]');
+  if (sectionLink) {
+    event.preventDefault();
+    if (sectionLink.dataset.section === 'reader') goToReader();
+    else goToView(sectionLink.dataset.section);
+    return;
+  }
+
+  // Notes link to activities with plain relative URLs, so the href works
+  // without JavaScript. Intercepting it here keeps the reading stack and the
+  // reader's place instead of reloading the page.
+  const pageLink = event.target.closest('a[href*="view=activities"], a[href*="view=organize"]');
+  if (pageLink && !pageLink.dataset.noteId) {
+    const target = pageLinkTarget(pageLink);
+    if (target) {
+      event.preventDefault();
+      goToView(target.view, { activity: target.activity, instance: target.instance });
+      return;
+    }
+  }
+
   const anchor = event.target.closest('a');
   if (!anchor || anchor.dataset.externalBrowser === 'true') return;
   if (anchor.dataset.designUrl && anchor.closest('.note-content')) {
@@ -1590,6 +1818,28 @@ function onDocumentClick(event) {
   const pane = anchor.closest('.pane');
   const index = pane ? Number(pane.dataset.index) : state.stack.length - 1;
   navigateFromPane(index, id, anchor.dataset.heading || null);
+}
+
+/**
+ * The page a link names, when it is a same-origin link to the catalog or the
+ * organizer workspace. Anything else — another origin, an unknown view — is
+ * left to the browser.
+ */
+function pageLinkTarget(anchor) {
+  let url;
+  try {
+    url = new URL(anchor.getAttribute('href') ?? '', window.location.href);
+  } catch {
+    return null;
+  }
+  if (url.origin !== window.location.origin) return null;
+  const view = url.searchParams.get('view');
+  if (view !== VIEW_ACTIVITIES && view !== VIEW_ORGANIZE) return null;
+  return {
+    view,
+    activity: url.searchParams.get('activity'),
+    instance: url.searchParams.get('instance'),
+  };
 }
 
 function onPopState() {
@@ -1913,7 +2163,7 @@ async function drainTrackingWrites() {
  * layered, so closing a dialog cannot resume tracking behind a hidden reader.
  */
 function syncTrackingPause() {
-  tracker?.setPaused(Boolean(demo?.hasOpenDialog()) || isAccountView(state.view));
+  tracker?.setPaused(Boolean(demo?.hasOpenDialog()) || isPageView(state.view));
 }
 
 /** Re-render the account region only when it is the region on screen. */
@@ -1976,7 +2226,14 @@ async function initDemo() {
       const ids = currentReadingMode() === 'page' ? state.stack.slice(-1) : state.stack;
       if (!ids.length) return applied;
       // Keep the URL and the visible stack in step with the new layout.
-      writeRouteUrl(ids, { view: state.view, hash: state.routeHash ?? '', section: state.accountSection, replace: true });
+      writeRouteUrl(ids, {
+        view: state.view,
+        hash: state.routeHash ?? '',
+        section: state.accountSection,
+        activity: state.pageActivity,
+        instance: state.pageInstance,
+        replace: true,
+      });
       state.stack = ids;
       if (state.view === VIEW_READER && !state.course) renderStack({ animate: false });
       syncAccountNav(state.view);
@@ -2006,7 +2263,7 @@ async function initDemo() {
   demo.onDialogChange(syncTrackingPause);
   tracker.setVisible(document.visibilityState !== 'hidden');
   tracker.start();
-  tracker.setActiveNote(isAccountView(state.view) ? null : state.course ? courseReader?.getActiveNoteId() : mostVisiblePaneId());
+  tracker.setActiveNote(isPageView(state.view) ? null : state.course ? courseReader?.getActiveNoteId() : mostVisiblePaneId());
   if (state.course && state.view === VIEW_READER && courseReader?.getActiveNoteId()) {
     tracker.markRendered(courseReader.getActiveNoteId());
   }
@@ -2189,7 +2446,7 @@ els.login.addEventListener('click', openUserInfo);
 // instead of leaving the stack scrolled to its leftmost pane.
 narrowLayout.addEventListener('change', (event) => {
   scheduleGeometry();
-  if (event.matches || isAccountView(state.view) || state.course) return;
+  if (event.matches || isPageView(state.view) || state.course) return;
   window.requestAnimationFrame(() => {
     if (!state.panes.length) return;
     scheduleGeometry();

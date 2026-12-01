@@ -414,9 +414,16 @@ test('account views are a separate page region, not panes in the stack', async (
   assert.match(html, /<main class="account" id="account" hidden/);
   assert.match(app, /function showRegion\(view\)/);
   assert.match(html, /<main id="course" aria-label="Course" hidden/);
-  assert.match(app, /els\.stack\.hidden = account \|\| state\.course;/);
-  assert.match(app, /els\.course\.hidden = account \|\| !state\.course;/);
+  assert.match(app, /els\.stack\.hidden = !reader \|\| state\.course;/);
+  assert.match(app, /els\.course\.hidden = !reader \|\| !state\.course;/);
   assert.match(app, /els\.account\.hidden = !account;/);
+  // The catalog and the organizer workspace are whole pages of their own, and
+  // the Course/Explore row belongs to the reader alone.
+  assert.match(html, /<main class="page" id="activities" hidden aria-label="Activities">/);
+  assert.match(html, /<main class="page" id="organize" hidden aria-label="Organize">/);
+  assert.match(app, /els\.activities\.hidden = view !== VIEW_ACTIVITIES;/);
+  assert.match(app, /els\.organize\.hidden = view !== VIEW_ORGANIZE;/);
+  assert.match(app, /if \(els\.readingPaths\) els\.readingPaths\.hidden = !reader;/);
 
   // The reserved pane ids are still read out of old URLs and migrated, but they
   // can never be opened as a reader pane again.
@@ -437,8 +444,8 @@ test('account views are a separate page region, not panes in the stack', async (
   assert.match(app, /function onPopState\(\) \{[\s\S]{0,200}reconcileRoute\(\);/);
 
   // A hidden reader is never measured, and a closed dialog cannot resume it.
-  assert.match(app, /tracker\?\.setPaused\(Boolean\(demo\?\.hasOpenDialog\(\)\) \|\| isAccountView\(state\.view\)\);/);
-  assert.match(app, /if \(isAccountView\(state\.view\) \|\| state\.course\) \{\n\s*if \(isAccountView\(state\.view\)\) tracker\?\.setActiveNote\(null\);\n\s*return;/);
+  assert.match(app, /tracker\?\.setPaused\(Boolean\(demo\?\.hasOpenDialog\(\)\) \|\| isPageView\(state\.view\)\);/);
+  assert.match(app, /if \(isPageView\(state\.view\) \|\| state\.course\) \{\n\s*if \(isPageView\(state\.view\)\) tracker\?\.setActiveNote\(null\);\n\s*return;/);
 
   // Admin navigation uses the same role predicate as the account views: the
   // demo-email shortcut is local-only.
@@ -486,7 +493,7 @@ test('the header exposes exactly one account entry, a dialog host and one accoun
   assert.equal((html.match(/<button[^>]*settings-button/g) ?? []).length, 1);
   assert.match(html, /id="settings-button"/);
   assert.match(html, /aria-label="Settings"/);
-  assert.match(html, /id="login-link"[^>]*>Log in<\/button>/);
+  assert.match(html, /id="login-link"[^>]*>Me<\/button>/);
   const app = await readFile('reader/public/app.js', 'utf8');
   assert.match(app, /els\.settings\.addEventListener\('click', \(\) => goToView\(VIEW_SETTINGS\)\);/);
   assert.match(app, /els\.login\.addEventListener\('click', openUserInfo\);/);
@@ -496,7 +503,7 @@ test('the header exposes exactly one account entry, a dialog host and one accoun
   assert.equal((html.match(/id="account"/g) ?? []).length, 1);
   // Settings and the authorized Admin entry live inside the account region.
   assert.match(html, /<nav class="account-nav" aria-label="Account views">/);
-  assert.match(html, /data-account-view="account"[^>]*>User</);
+  assert.match(html, /data-account-view="account"[^>]*>Me</);
   assert.doesNotMatch(html, />User info</);
   assert.match(html, /data-account-view="settings"[^>]*>Settings</);
   assert.match(html, /data-account-view="admin"[^>]*hidden>Admin</);

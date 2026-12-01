@@ -52,6 +52,12 @@
       <header class="app-header">
         <a class="app-title" id="app-title" href="/">Vitruvian Institute</a>
 
+        <nav class="primary-nav" aria-label="Sections">
+          <a class="primary-nav-link" id="nav-learn" data-section="reader" href="./">Learn</a>
+          <a class="primary-nav-link" id="nav-activities" data-section="activities" href="./?view=activities">Activities</a>
+          <a class="primary-nav-link" id="nav-organize" data-section="organize" href="./?view=organize">Organize</a>
+        </nav>
+
         <nav class="app-nav" aria-label="Reader">
           <button class="header-button" id="random-button" type="button" hidden>Random note</button>
 
@@ -74,7 +80,7 @@
             <div class="search-popover" id="search-results" role="listbox" aria-label="Search results" hidden></div>
           </form>
 
-          <button class="header-link login-link" id="login-link" type="button">Log in</button>
+          <button class="header-link login-link" id="login-link" type="button">Me</button>
           <button class="header-icon-button" id="settings-button" type="button" aria-label="Settings" title="Settings">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"></circle>
@@ -84,6 +90,18 @@
         </nav>
       </header>
 
+      <!--
+        The same three sections, as a second row on a phone. The header cannot
+        hold the title, the search field, the section links and the account
+        controls at once on a narrow screen; below 800px the header's copy is
+        hidden and this row is shown instead.
+      -->
+      <nav class="section-nav" aria-label="Sections">
+        <a class="section-nav-link" data-section="reader" href="./">Learn</a>
+        <a class="section-nav-link" data-section="activities" href="./?view=activities">Activities</a>
+        <a class="section-nav-link" data-section="organize" href="./?view=organize">Organize</a>
+      </nav>
+
       <nav class="reading-paths" aria-label="Reading paths">
         <a id="course-link" data-reading-path="course" href="./?course=guide">Course</a>
         <a id="explore-link" data-reading-path="explore" href="./" aria-current="page">Explore<span class="reading-path-hint" hidden>Leave course</span></a>
@@ -91,6 +109,30 @@
 
       <main class="stack" id="stack" aria-label="Open notes"></main>
       <main id="course" aria-label="Course" hidden></main>
+
+      <!--
+        The activity catalog and the organizer workspace are whole pages beside
+        the reader, like the account region. Every preview is public: neither
+        page asks for an account to be read, and both keep the reading query
+        parameters so "Return to notes" restores the stack exactly.
+      -->
+      <main class="page" id="activities" hidden aria-label="Activities">
+        <div class="page-inner">
+          <div class="account-return">
+            <a class="account-nav-back" id="activities-back" data-account-back href="./"><span aria-hidden="true">←</span> Return to notes</a>
+          </div>
+          <div class="page-content note-content" id="activities-content" tabindex="-1"></div>
+        </div>
+      </main>
+
+      <main class="page" id="organize" hidden aria-label="Organize">
+        <div class="page-inner">
+          <div class="account-return">
+            <a class="account-nav-back" id="organize-back" data-account-back href="./"><span aria-hidden="true">←</span> Return to notes</a>
+          </div>
+          <div class="page-content note-content" id="organize-content" tabindex="-1"></div>
+        </div>
+      </main>
 
       <!--
         The account region is a whole page beside the reader, not a pane: no
@@ -103,7 +145,7 @@
             <a class="account-nav-back" id="account-back" data-account-back href="./"><span aria-hidden="true">←</span> Return to notes</a>
           </div>
           <nav class="account-nav" aria-label="Account views">
-            <a class="account-nav-link" id="account-user-link" data-account-view="account" href="./?view=account">User</a>
+            <a class="account-nav-link" id="account-user-link" data-account-view="account" href="./?view=account">Me</a>
             <a class="account-nav-link" id="account-settings-link" data-account-view="settings" href="./?view=settings">Settings</a>
             <a class="account-nav-link" id="account-admin-link" data-account-view="admin" href="./?view=admin" hidden>Admin</a>
           </nav>

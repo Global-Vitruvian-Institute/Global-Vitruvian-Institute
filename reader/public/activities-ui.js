@@ -82,12 +82,23 @@ function statusBadge(status) {
 }
 
 /** Join a list of values for a fact row, skipping empties. */
-function joinValues(values, mapper = (value) => String(value)) {
+function joinValues(values, mapper = (value) => String(value), separator = ', ') {
   if (!Array.isArray(values)) return '';
   return values
     .filter((value) => value !== null && value !== undefined && value !== '')
     .map(mapper)
-    .join(', ');
+    .join(separator);
+}
+
+/**
+ * True when the definition's own body already carries this section. The
+ * preview then leaves the body to say it once instead of repeating the same
+ * heading and list underneath the facts.
+ */
+function bodyHasHeading(definition, heading) {
+  const html = String(definition?.html ?? '');
+  const pattern = new RegExp(`<h[1-6][^>]*>\\s*${heading}\\s*</h[1-6]>`, 'i');
+  return pattern.test(html);
 }
 
 /** Everything a query is matched against: titles, summaries and taxonomy. */
@@ -157,7 +168,7 @@ export function previewFacts(definition) {
   add('Setting', humanize(source.setting));
   add('Facilitation', humanize(source.facilitation));
   add('Support', humanize(source.support));
-  add('Suitability', joinValues(source.suitability, humanize));
+  add('Suitability', joinValues(source.suitability, humanize, '; '));
   add('Coordination', humanize(source.coordination));
   add('Access', humanize(source.access));
   add('Lifecycle', humanize(source.lifecycle));
@@ -601,7 +612,8 @@ export function createActivitiesUi({
 
     article.append(facts(previewFacts(definition)));
 
-    if (Array.isArray(definition.materials) && definition.materials.length) {
+    if (Array.isArray(definition.materials) && definition.materials.length
+      && !bodyHasHeading(definition, 'Materials')) {
       const materials = section('Materials', 'page-section');
       const list = el('ul');
       for (const material of definition.materials) list.append(el('li', '', String(material)));
@@ -618,7 +630,7 @@ export function createActivitiesUi({
       article.append(built.block);
     }
 
-    const completion = buildCompletionMethods(definition);
+    const completion = bodyHasHeading(definition, 'Completion') ? null : buildCompletionMethods(definition);
     if (completion) article.append(completion);
 
     article.append(await buildPreviewActions(definition, acknowledgements, signal));
