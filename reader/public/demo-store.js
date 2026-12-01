@@ -28,12 +28,22 @@ import {
 } from './demo-model.js';
 
 export const DEMO_DB_NAME = 'vitruvian-demo';
-export const DEMO_DB_VERSION = 1;
+export const DEMO_DB_VERSION = 2;
 /** Bump to re-seed a browser that already carries an older fixture set. */
 export const DEMO_SEED_VERSION = 1;
 
 export const DEMO_STORE_NAMES = Object.freeze([
   'accounts', 'submissions', 'evidence', 'reviewEvents', 'pins', 'stats', 'meta',
+]);
+
+/**
+ * The learning-platform stores, added in database version 2. They are kept
+ * separate from the participation demo's own stores so the two features can
+ * evolve without rewriting each other's records. `learning-store.js` reads and
+ * writes them through the small `learning` adapter returned below.
+ */
+export const LEARNING_STORE_NAMES = Object.freeze([
+  'learningProfiles', 'learningInstances', 'learningParticipants', 'learningParticipations',
 ]);
 
 export class DemoStorageError extends Error {
@@ -222,6 +232,27 @@ export function createDemoStore({
     }
     if (!database.objectStoreNames.contains('meta')) {
       database.createObjectStore('meta', { keyPath: 'key' });
+    }
+    // Version 2: the learning platform. Additive, so an older database opens
+    // and gains these stores without touching the demo's existing records.
+    if (!database.objectStoreNames.contains('learningProfiles')) {
+      database.createObjectStore('learningProfiles', { keyPath: 'accountId' });
+    }
+    if (!database.objectStoreNames.contains('learningInstances')) {
+      const store = database.createObjectStore('learningInstances', { keyPath: 'id' });
+      store.createIndex('ownerId', 'ownerId');
+      store.createIndex('organizerId', 'organizerId');
+      store.createIndex('definitionId', 'definitionId');
+    }
+    if (!database.objectStoreNames.contains('learningParticipants')) {
+      const store = database.createObjectStore('learningParticipants', { keyPath: 'key' });
+      store.createIndex('instanceId', 'instanceId');
+      store.createIndex('accountId', 'accountId');
+    }
+    if (!database.objectStoreNames.contains('learningParticipations')) {
+      const store = database.createObjectStore('learningParticipations', { keyPath: 'id' });
+      store.createIndex('instanceId', 'instanceId');
+      store.createIndex('accountId', 'accountId');
     }
   }
 
@@ -533,16 +564,55 @@ export function createDemoStore({
    * accounts, their submissions, evidence and reading statistics are gone.
    */
   async function resetAll() {
-    await putRecords(DEMO_STORE_NAMES, (tx) => {
-      for (const storeName of DEMO_STORE_NAMES) tx.objectStore(storeName).clear();
+    // The demo reset clears the learning platform too: it is local demo data,
+    // and a reader who asks to wipe this browser should not be left with
+    // orphaned instances pointing at deleted accounts.
+    const stores = [...DEMO_STORE_NAMES, ...LEARNING_STORE_NAMES];
+    await putRecords(stores, (tx) => {
+      for (const storeName of stores) tx.objectStore(storeName).clear();
       writeFixtures(tx, seedFixtures());
     });
   }
+
+  /**
+   * A tiny, store-agnostic persistence adapter for the learning platform.
+   * `learning-store.js` speaks in records and never sees IndexedDB itself, so
+   * the same code can run against the Supabase client instead.
+   *
+   * `writeAll` and `removeAll` take a list of `{ store, record }` / `{ store, key }`
+   * entries and run them in one transaction, so a join cannot half-happen.
+   */
+  const learning = {
+    readOne: (storeName, key) => readOne(storeName, key),
+    readAll: (storeName, options) => readAll(storeName, options),
+    write: (storeName, record) => putRecords([storeName], (tx) => {
+      tx.objectStore(storeName).put(record);
+      return record;
+    }),
+    writeAll: (entries) => {
+      const stores = [...new Set(entries.map((entry) => entry.store))];
+      return putRecords(stores, (tx) => {
+        for (const entry of entries) tx.objectStore(entry.store).put(entry.record);
+        return entries.length;
+      });
+    },
+    remove: (storeName, key) => putRecords([storeName], (tx) => {
+      tx.objectStore(storeName).delete(key);
+    }),
+    removeAll: (entries) => {
+      const stores = [...new Set(entries.map((entry) => entry.store))];
+      return putRecords(stores, (tx) => {
+        for (const entry of entries) tx.objectStore(entry.store).delete(entry.key);
+        return entries.length;
+      });
+    },
+  };
 
   return {
     open,
     name,
     version,
+    learning,
     isAdminEmail: (email) => normalizeEmail(email) === DEMO_ADMIN_EMAIL,
     listAccounts,
     sendCode,

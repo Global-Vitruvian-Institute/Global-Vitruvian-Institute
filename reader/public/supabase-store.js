@@ -400,6 +400,9 @@ export function createSupabaseStore({ config, client = null } = {}) {
   return {
     mode: 'supabase',
     remote: true,
+    // The learning-platform store talks to the same client, so it reuses the
+    // session, the REST helpers and the RPC transport the account views use.
+    client: supabase,
     disclosure: REMOTE_DISCLOSURE,
     account: () => (session ? { ...session } : null),
     open,
