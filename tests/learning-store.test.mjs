@@ -670,6 +670,138 @@ test('remote guest timeout leaves stable source IDs and sanitized payload for re
   assert.equal((await learning.listInstances()).length, 0);
 });
 
+test('all seven remote mutation boundaries explicitly carry the initiating account', async () => {
+  const storage = memoryStorage();
+  const { client } = stubRemote();
+  const readRpc = client.rpc;
+  const seen = [];
+  const mutations = new Set(['learning_save_profile', 'learning_create_instance', 'learning_update_instance',
+    'learning_join_instance', 'learning_complete_instance', 'learning_verify_participation', 'learning_import_guest']);
+  client.rpc = async (fn, args) => {
+    if (!mutations.has(fn)) return readRpc(fn, args);
+    assert.equal(args.p_expected_account_id, 'acct-1');
+    seen.push(fn);
+    throw new LearningError('Boundary rejected', '42501');
+  };
+  const learning = createLearningStore({ store: { client }, definitions: LEARNING_DEFINITIONS, storage });
+  await learning.createInstance({ definitionId: 'Breath' });
+  const attempts = [
+    () => learning.saveProfile('acct-1'),
+    () => learning.createInstance({ definitionId: 'Breath', accountId: 'acct-1' }),
+    () => learning.updateInstance('remote-1', { notes: 'A notes' }, { accountId: 'acct-1' }),
+    () => learning.joinInstance('remote-1', { accountId: 'acct-1' }),
+    () => learning.completeInstance('remote-1', { accountId: 'acct-1', method: 'self-report' }),
+    () => learning.verifyParticipation('part-1', { accountId: 'acct-1', status: 'verified' }),
+    () => learning.importGuest('acct-1'),
+  ];
+  for (const attempt of attempts) await assert.rejects(attempt, e => e.code === '42501');
+  assert.deepEqual(new Set(seen), mutations);
+});
+
+test('cooperating imports into different accounts serialize and re-read guest storage', async () => {
+  const storage = memoryStorage();
+  const guest = createLearningStore({ storage, definitions: LEARNING_DEFINITIONS });
+  await guest.createInstance({ definitionId: 'Breath' });
+  const entered = deferred(), release = deferred();
+  const accounts = [];
+  const client = { async rpc(fn, args) {
+    accounts.push(args.p_expected_account_id); entered.resolve(); await release.promise;
+    return { instances: 1, participants: 1, participations: 0 };
+  } };
+  const a = createLearningStore({ store: { client }, storage, definitions: LEARNING_DEFINITIONS });
+  const b = createLearningStore({ store: { client }, storage, definitions: LEARNING_DEFINITIONS });
+  const first = a.importGuest('A');
+  await entered.promise;
+  const second = b.importGuest('B');
+  await Promise.resolve();
+  assert.deepEqual(accounts, ['A']);
+  release.resolve();
+  await first;
+  assert.deepEqual(await second, { instances: 0, participants: 0, participations: 0 });
+  assert.deepEqual(accounts, ['A']);
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+for (const change of ['new-instance', 'new-completion', 'edited-notes', 'edited-reflection']) {
+  test(`paused guest import preserves orphan-free concurrent ${change}`, async () => {
+    const storage = memoryStorage();
+    const guest = createLearningStore({ definitions: LEARNING_DEFINITIONS, storage });
+    const instance = await guest.createInstance({ definitionId: 'Breath' });
+    await guest.saveProfile(null, { accountType: 'learner' });
+    if (change === 'edited-reflection') await guest.completeInstance(instance.id, { method: 'self-report', reflection: 'original' });
+    const { demo, account } = await signedInLocal();
+    const entered = deferred(), release = deferred();
+    const learning = createLearningStore({ definitions: LEARNING_DEFINITIONS, storage, store: { learning: {
+      ...demo.learning,
+      async writeAll(entries) { await demo.learning.writeAll(entries); entered.resolve(); await release.promise; },
+    } } });
+    const pending = learning.importGuest(account.id);
+    await entered.promise;
+    let added;
+    if (change === 'new-instance') added = await guest.createInstance({ definitionId: 'Breath', notes: 'new tab' });
+    if (change === 'new-completion') await guest.completeInstance(instance.id, { method: 'self-report', reflection: 'new completion' });
+    if (change === 'edited-notes') await guest.updateInstance(instance.id, { notes: 'new notes' });
+    if (change === 'edited-reflection') {
+      const blob = JSON.parse(storage.getItem(GUEST_STORAGE_KEY));
+      Object.values(blob.participations)[0].reflection = 'new reflection';
+      storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(blob));
+    }
+    release.resolve();
+    await pending;
+    const blob = JSON.parse(storage.getItem(GUEST_STORAGE_KEY));
+    const retained = added ?? instance;
+    assert.ok(blob.instances[retained.id]);
+    assert.ok(blob.participants[`${retained.id}:${blob.guestId}`]);
+    assert.ok(blob.profiles[blob.guestId]);
+    for (const row of Object.values(blob.participations)) assert.ok(blob.instances[row.instanceId]);
+    if (change.startsWith('edited-')) {
+      await assert.rejects(learning.importGuest(account.id), e => e.code === 'IMPORT_CONFLICT');
+      assert.deepEqual(JSON.parse(storage.getItem(GUEST_STORAGE_KEY)), blob);
+    } else {
+      await learning.importGuest(account.id);
+      assert.equal((await guest.listInstances()).length, 0);
+      const records = await learning.listParticipations({ accountId: account.id });
+      assert.equal(records.length, change === 'new-completion' ? 1 : 0);
+    }
+  });
+}
+
+test('guest cleanup retry refuses changed account work without deleting guest originals', async () => {
+  const storage = memoryStorage();
+  const { demo, account } = await signedInLocal();
+  const learning = createLearningStore({ store: demo, definitions: LEARNING_DEFINITIONS, storage });
+  await learning.createInstance({ definitionId: 'Breath', notes: 'original' });
+  const snapshot = storage.getItem(GUEST_STORAGE_KEY);
+  await learning.importGuest(account.id);
+  storage.setItem(GUEST_STORAGE_KEY, snapshot);
+  const [imported] = await learning.listInstances({ accountId: account.id });
+  await learning.updateInstance(imported.id, { notes: 'account edit' }, { accountId: account.id });
+  await assert.rejects(learning.importGuest(account.id), e => e.code === 'IMPORT_CONFLICT');
+  assert.equal(storage.getItem(GUEST_STORAGE_KEY), snapshot);
+  assert.equal((await learning.getInstance(imported.id, { accountId: account.id })).notes, 'account edit');
+});
+
+test('historical instances and credentials survive removed/withdrawn definitions and methods', async () => {
+  const { demo, learning, account } = await signedInLocal();
+  const first = await learning.createInstance({ definitionId: 'Breath', accountId: account.id, title: 'Stored title' });
+  await learning.completeInstance(first.id, { accountId: account.id, method: 'self-report' });
+  await learning.createInstance({ definitionId: 'listening-exchange', accountId: account.id });
+  const credentials = await learning.credentialsFor(account.id);
+  for (const definitions of [[], LEARNING_DEFINITIONS.map(d => ({ ...d, availability: 'example', completionMethods: ['organizer'] }))]) {
+    const history = createLearningStore({ store: demo, definitions });
+    assert.equal((await history.listInstances({ accountId: account.id })).length, 2);
+    assert.equal((await history.getInstance(first.id, { accountId: account.id })).title, 'Stored title');
+    assert.deepEqual(await history.credentialsFor(account.id), credentials);
+    await assert.rejects(history.createInstance({ definitionId: 'Breath', accountId: account.id }));
+    await assert.rejects(history.completeInstance(first.id, { accountId: account.id, method: 'self-report' }));
+  }
+});
+
 test('an unavailable store refuses account work instead of pretending', async () => {
   const unavailable = { mode: 'unavailable', remote: true };
   const learning = createLearningStore({ store: unavailable, definitions: LEARNING_DEFINITIONS });

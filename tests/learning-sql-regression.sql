@@ -35,6 +35,16 @@ begin
  raise exception 'SECURITY REGRESSION: unexpectedly allowed: %',command;
 end $$;
 grant execute on function public.expect_denied(text) to authenticated;
+create function public.expect_account_changed(command text) returns void language plpgsql as $$
+begin
+ begin execute command;
+ exception when insufficient_privilege then
+  if sqlerrm='Account changed' then return; end if;
+  raise;
+ end;
+ raise exception 'Account boundary unexpectedly allowed: %',command;
+end $$;
+grant execute on function public.expect_account_changed(text) to authenticated;
 set role authenticated;
 select set_config('test.uid','00000000-0000-0000-0000-000000000001',false);
 select public.expect_denied($q$select public.learning_save_profile('learner',array['admin'])$q$);
@@ -87,6 +97,24 @@ update public.learning_definitions set required_acknowledgements=array['join-agr
 set role authenticated;
 select public.expect_denied(format('select public.learning_join_instance(%L)',:'instance_id'));
 select public.learning_join_instance(:'instance_id',array['join-agree']);
+-- A and B are BOTH members. The initiating A id must not authorize B's token.
+select public.expect_account_changed(format('select public.learning_complete_instance(%L,''self-report'',p_expected_account_id=>''00000000-0000-0000-0000-000000000001'')',:'instance_id'));
+select public.assert_true((select count(*)=0 from public.learning_list_participations(:'instance_id')));
+-- Every mutation checks identity at entry, before reading/validating its args.
+do $$ declare expected text; command text; begin
+ foreach expected in array array['''00000000-0000-0000-0000-000000000001''','null'] loop
+  foreach command in array array[
+   'learning_save_profile(null,p_expected_account_id=>',
+   'learning_create_instance(null,p_expected_account_id=>',
+   'learning_update_instance(null,p_expected_account_id=>',
+   'learning_join_instance(null,p_expected_account_id=>',
+   'learning_complete_instance(null,null,p_expected_account_id=>',
+   'learning_verify_participation(null,null,p_expected_account_id=>',
+   'learning_import_guest(null,p_expected_account_id=>'] loop
+   perform public.expect_account_changed('select public.'||command||expected||')');
+  end loop;
+ end loop;
+end $$;
 reset role;
 update public.learning_definitions set required_acknowledgements='{}' where id='test-public';
 set role authenticated;
@@ -168,6 +196,14 @@ do $$ begin
  if (select count(*) from public.learning_participations)<>1 then raise exception 'Import completion duplicated'; end if;
  if exists(select 1 from public.learning_participations where status<>'pending' or verified_by is not null) then raise exception 'Forged verification imported'; end if;
 end $$;
+-- Cleanup failure followed by an account edit must never erase retained guest work on retry.
+select public.learning_update_instance((select id from public.learning_instances limit 1),'{"notes":"account edit"}');
+select public.expect_denied($q$select public.learning_import_guest('{"instances":[{"id":"guest:1","definitionId":"test-public","state":"active","title":"Imported"}],"participations":[]}')$q$);
+select public.assert_true((select notes='account edit' from public.learning_instances limit 1));
+select public.learning_update_instance((select id from public.learning_instances limit 1),'{"notes":""}');
+-- Retrying changed guest content must report conflict, not count skipped data as imported.
+select public.expect_denied($q$select public.learning_import_guest('{"instances":[{"id":"guest:1","definitionId":"test-public","state":"active","title":"Guest edit"}],"participations":[]}')$q$);
+select public.expect_denied($q$select public.learning_import_guest('{"instances":[{"id":"guest:1","definitionId":"test-public","state":"active","title":"Imported"}],"participations":[{"instanceId":"guest:1","definitionId":"test-public","method":"organizer","reflection":"Guest edit"}]}')$q$);
 select public.expect_denied($q$select public.learning_import_guest('{"instances":[{"id":"bad","definitionId":"test-restricted","state":"active"}],"participations":[]}')$q$);
 select public.expect_denied($q$select public.learning_import_guest('{"instances":[{"id":"bad","definitionId":"test-example","state":"active"}],"participations":[]}')$q$);
 select public.expect_denied($q$select public.learning_import_guest('{"instances":[{"id":"bad","definitionId":"test-public","state":"active","organizerId":"00000000-0000-0000-0000-000000000003"}],"participations":[]}')$q$);
@@ -188,4 +224,13 @@ set role anon;
 select public.expect_denied(format('select public.learning_get_join_preview(%L)',:'instance_id'));
 select public.expect_denied(format('select public.learning_get_evidence_reference(%L)',:'participant_id'));
 reset role;
+-- Withdrawn offers/methods do not filter already issued participation history.
+update public.learning_definitions set availability='example',completion_methods=array['organizer'] where id='test-public';
+set role authenticated;
+select set_config('test.uid','00000000-0000-0000-0000-000000000002',false);
+select public.assert_true(public.learning_get_instance(:'instance_id')->>'title'='test-public');
+select public.assert_true((select count(*)=1 from public.learning_list_participations() where status='verified'));
+select public.expect_denied(format('select public.learning_complete_instance(%L,''self-report'')',:'instance_id'));
+reset role;
+update public.learning_definitions set availability='available',completion_methods=array['self-report','evidence','organizer'] where id='test-public';
 select 'learning SQL regressions passed';

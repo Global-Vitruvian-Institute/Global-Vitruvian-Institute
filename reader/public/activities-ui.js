@@ -300,21 +300,22 @@ export function createActivitiesUi({
     } catch (error) { if (alive(token, id)) { host.replaceChildren(errorLine()); reportError(host.firstChild, error); } }
   }
 
-  function completionForm(instance, definition, mine, token, id) {
+  function completionForm(instance, definition, mine, token, id, archived = false) {
     const form = el('form', 'activity-form');
     const error = errorLine();
     if (mine) {
       form.append(el('h2', '', 'Your participation'), statusBadge(mine.status));
       if (mine.feedback) form.append(el('p', 'activity-feedback', `Feedback: ${mine.feedback}`));
-      if (mine.status !== 'changes_requested') {
+      if (mine.status !== 'changes_requested' || archived) {
         if (mine.reflection) form.append(el('p', 'activity-record-text', mine.reflection));
         if (mine.artifactUrl) {
           const artifact = el('a', '', 'View artifact'); artifact.href = mine.artifactUrl; artifact.target = '_blank'; artifact.rel = 'noopener noreferrer'; form.append(artifact);
         }
         if (mine.submissionId) form.append(evidenceViewer.buttonFor(mine));
         form.append(caption(mine.status === 'completed' ? 'Self-reported completion. Added to your credentials.'
-          : mine.status === 'verified' ? 'Participation verified. Added to your credentials.' : 'Your submission is saved and awaits verification.'));
-        if (!instance.organizerId) form.append(link('Repeat this activity', { activity: definition.id }));
+          : mine.status === 'verified' ? 'Participation verified. Added to your credentials.'
+          : mine.status === 'pending' ? 'Your submission is saved and awaits verification.' : 'Changes were requested. This archived record can no longer be resubmitted.'));
+        if (!instance.organizerId && !archived) form.append(link('Repeat this activity', { activity: definition.id }));
         return form;
       }
     }
@@ -421,7 +422,16 @@ export function createActivitiesUi({
       if (instance.organizerId) stage.append(document.createTextNode('Session: '));
       stage.append(statusBadge(instance.state)); host.append(stage);
       if (instance.plannedAt) host.append(caption(`Planned ${formatDateTime(instance.plannedAt)}`));
-      if (!definition) { host.append(caption('The activity definition is no longer published. Your saved undertaking remains here.')); return; }
+      const records = await learning.listParticipations({ accountId: id, instanceId: instance.id });
+      if (!alive(token, id)) return;
+      const mine = records.find(r => !id || r.accountId === id);
+      if (!definition || definition.availability !== 'available') {
+        host.append(caption('This activity is archived. Saved notes and participation remain available; new completion is no longer offered.'));
+        if (instance.notes) host.append(el('h2', '', 'Working notes'), el('p', 'activity-record-text', instance.notes));
+        if (mine) host.append(completionForm(instance, definition, mine, token, id, true));
+        else host.append(caption('No completion was submitted.'));
+        return;
+      }
       host.append(link('Full activity preview', { activity: definition.id }));
       const instructions = el('details', 'activity-details'); instructions.open = true;
       instructions.append(el('summary', '', 'Instructions and materials'), body(definition)); host.append(instructions);
@@ -429,9 +439,6 @@ export function createActivitiesUi({
         host.append(caption('Organized session. Your completion is recorded separately from the session’s progress.'));
         if (instance.organizerId === id) host.append(link('Manage in Organize', { instance: instance.id }, 'organize'));
       } else host.append(planEditor(instance, token, id));
-      const records = await learning.listParticipations({ accountId: id, instanceId: instance.id });
-      if (!alive(token, id)) return;
-      const mine = records.find(r => !id || r.accountId === id);
       host.append(completionForm(instance, definition, mine, token, id));
       if (!instance.organizerId && ['planned', 'active'].includes(instance.state) && !mine) {
         const actions = el('div', 'page-actions'); const error = errorLine();

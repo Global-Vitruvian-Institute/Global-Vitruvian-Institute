@@ -4,7 +4,7 @@ import {
   INSTANCE_TRANSITIONS, LearningError, canOrganize, createDefinitionIndex, normalizeArtifactUrl,
 } from './learning-model.js';
 import {
-  badge, button, caption, checkbox, el, facts, field, formatDateTime, pageTitle, section, showEmpty,
+  badge, button, caption, checkbox, el, facts, field, formatDateTime, pageTitle, section,
 } from './ui-kit.js';
 
 const STATES = { planned: 'Planned', active: 'Active', completed: 'Completed', cancelled: 'Cancelled' };
@@ -111,7 +111,7 @@ export function createOrganizeUi({
 
   function createPanel(id, token) {
     const panel = section('Create an instance', 'organize-panel');
-    if (!available.length) { showEmpty(panel, 'No available activities are published yet.'); return panel; }
+    if (!available.length) { panel.append(caption('No available activities are published yet.', 'page-empty')); return panel; }
     const form = el('form', 'organize-form');
     const label = el('label', 'page-label', 'Activity');
     label.htmlFor = 'organize-definition';
@@ -251,7 +251,7 @@ export function createOrganizeUi({
     const records = await learning.listParticipations({ instanceId: instance.id, accountId: id });
     const roster = section('Participants', 'organize-participants');
     const ids = [...new Set(instance.participantIds ?? [])];
-    if (!ids.length) showEmpty(roster, 'No participants have joined yet.');
+    if (!ids.length) roster.append(caption('No participants have joined yet.', 'page-empty'));
     for (const participantId of ids) {
       const row = el('div', 'organize-participant');
       row.append(el('h4', 'organize-row-title', participantId === id ? 'You' : participantId));
@@ -273,7 +273,7 @@ export function createOrganizeUi({
       row.append(preview(definition.id));
       panel.append(row);
     }
-    if (!available.length && !examples.length) showEmpty(panel, 'No activities are published yet.');
+    if (!available.length && !examples.length) panel.append(caption('No activities are published yet.', 'page-empty'));
     return panel;
   }
 
@@ -306,7 +306,7 @@ export function createOrganizeUi({
     if (options.instance) { page.append(await detailPanel(options.instance, id, token)); return page; }
     const panel = section('Instances you organize', 'organize-panel');
     const instances = await learning.listInstances({ accountId: id, organizing: true });
-    if (!instances.length) showEmpty(panel, 'No organized instances yet. Create one below.');
+    if (!instances.length) panel.append(caption('No organized instances yet. Create one below.', 'page-empty'));
     for (const instance of instances) {
       const row = el('div', 'organize-row');
       row.append(el('h3', 'organize-row-title', instance.title), statusBadge(instance.state, STATES));

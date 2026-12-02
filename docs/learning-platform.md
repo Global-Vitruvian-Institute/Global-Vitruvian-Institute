@@ -92,6 +92,8 @@ funded opportunities, or claims of approved safeguarding/organizer arrangements.
   repeated as new undertakings; no recurring scheduler is claimed.
 - **Organize:** create/edit dated instances, manage lifecycle, copy invitations,
   inspect the joined roster, open requirements/resources, and review work.
+  Issued reviewers additionally have a queue for independent evidence with no
+  session organizer; a self-selected learning role does not grant this queue.
   Participants submit for themselves; organizers do not impersonate learners.
 - **Me:** completion credentials, qualifications and badge state, activity
   summary, account type/role editor, existing reading statistics and portfolio.
@@ -115,12 +117,19 @@ No messaging, feed, followers, public profiles, or social networking is added.
 for browser guests, the local account demo, and Supabase. Guest reads do not
 create storage records. Guest records stay separate until an explicit import in
 Me. Import preserves retry identity, normalizes untrusted completion statuses,
-and removes browser originals only after a successful account write.
+and removes browser originals only after a successful account write. Cleanup
+preserves guest work created or edited during import. A conflicting guest/account
+edit is reported and retained for explicit reconciliation rather than merged or
+discarded silently. Cooperating tabs serialize imports using Web Locks where
+available.
 
 The database is the production authority: narrow RPCs, RLS, participant
 membership, issued staff permissions, uniqueness, and row locks protect writes.
-Self-selected organizer roles do not bypass private records. The local demo is
-not authentication: its account IDs and data are user-editable browser storage.
+Self-selected organizer roles do not bypass private records. Every mutating
+learning RPC binds the expected initiating account to `auth.uid()`, so an account
+switch during a read or upload cannot apply the mutation as the new account.
+The local demo is not authentication: its account IDs and data are user-editable
+browser storage.
 
 The Markdown catalog is the **single source**. `npm run build` generates
 `dist/learning-catalog.sql` as its server-enforcement projection. Apply that
@@ -128,6 +137,10 @@ projection with an owner/service-role deployment process after the migration,
 and update it on catalog releases. There is no second hardcoded JavaScript or
 SQL catalog. Missing server installation produces a visible error rather than
 pretending that browser-local data was saved remotely.
+
+Retired definitions do not hide saved history or credentials. Archived instances
+remain readable with their stored titles, notes, evidence, and participation;
+current-offer checks apply only to new work, not historical reads.
 
 Legacy note reflections, submissions, evidence, reading statistics, and portfolio
 history are preserved. They are not silently converted into verified credentials.

@@ -86,6 +86,11 @@ function dom() {
     append(...nodes) { this.children.push(...nodes); if (this.tagName === 'select' && !this.value) this.value = nodes[0]?.value ?? ''; }
     replaceChildren(...nodes) { this.text = ''; this.children = nodes; }
     setAttribute() {}
+    focus() { document.activeElement = this; }
+    querySelector(selector) {
+      const find = node => node.className === 'me-profile-editor' ? node.children.find(child => child.tagName === 'summary') : node.children.map(find).find(Boolean);
+      return selector === '.me-profile-editor > summary' ? find(this) ?? null : null;
+    }
     addEventListener(name, fn) { (this.events[name] ??= []).push(fn); }
     async fire(name) { await Promise.all((this.events[name] ?? []).map(fn => fn({ preventDefault() {} }))); }
   }
@@ -125,6 +130,7 @@ test('Me orders records first, saves roles explicitly once, then notifies after 
     resolveSave();
     await first;
     assert.equal(calls[1], 'rendered');
+    assert.equal(document.activeElement.tagName, 'summary');
     ui.destroy();
   } finally { delete globalThis.document; }
 });

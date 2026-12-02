@@ -4,6 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { activityRegistrySql } from '../reader/src/activity-registry.js';
+import { loadActivities } from '../reader/src/activities.js';
+import { loadVault, loadFrontmatterParser } from '../reader/src/vault.js';
 
 // A disposable local PostgreSQL cluster, never the deployment or a user's DB.
 // Skip honestly on machines without server binaries (or when running as root).
@@ -41,6 +44,13 @@ test('SQL learning RPC authorization, RLS, invariants and timeout-safe import', 
     assert.equal(races.filter(r => r.code === 0).length, 1, JSON.stringify(races));
     assert.match(races.find(r => r.code !== 0).stderr, /Already completed/);
     assert.equal(run('psql', [...psqlArgs, '-c', `select count(*) from public.learning_participations where instance_id='${id}';`]).trim(), '1');
+    // The actual Markdown projection must apply to the same migrated schema,
+    // including spaces/fragments in stable IDs and withdrawal without deletion.
+    await loadFrontmatterParser();
+    const catalog = await loadActivities('activities', await loadVault('vault'));
+    run('psql', [...psqlArgs, '-c', activityRegistrySql(catalog)]);
+    assert.equal(run('psql', [...psqlArgs, '-c', "select count(*) from public.learning_definitions where availability='available';"]).trim(), String(catalog.filter(d => d.availability === 'available').length));
+    assert.equal(run('psql', [...psqlArgs, '-c', `select count(*) from public.learning_participations where instance_id='${id}';`]).trim(), '1', 'catalog publication retains historical participation');
   } finally {
     if (started) run('pg_ctl', ['-D', data, '-m', 'immediate', '-w', 'stop']);
     await rm(dir, { recursive: true, force: true });

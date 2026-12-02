@@ -126,20 +126,20 @@ language sql stable security definer set search_path='' as $$
  from public.learning_instance_participants p where p.instance_id=i.id and
  (p.account_id=auth.uid() or public.learning_can_review(i.id))), '[]'::jsonb)) from public.learning_instances i where id=p_id;
 $$;
-create function public.learning_save_profile(p_account_type text,p_roles text[] default '{}') returns public.learning_profiles
+create function public.learning_save_profile(p_account_type text,p_roles text[] default '{}',p_expected_account_id uuid default auth.uid()) returns public.learning_profiles
 language plpgsql security definer set search_path='' as $$
 declare r public.learning_profiles;
 begin
- if auth.uid() is null then raise exception 'Not signed in' using errcode='42501'; end if;
+ if auth.uid() is null or p_expected_account_id is distinct from auth.uid() then raise exception 'Account changed' using errcode='42501'; end if;
  insert into public.learning_profiles(account_id,account_type,roles) values(auth.uid(),p_account_type,coalesce(p_roles,'{}'))
  on conflict(account_id) do update set account_type=excluded.account_type,roles=excluded.roles,updated_at=now() returning * into r;
  return r;
 end $$;
-create function public.learning_create_instance(p_definition_id text,p_title text default null,p_state text default 'planned',p_planned_at timestamptz default null,p_notes text default '',p_organizer uuid default null,p_acknowledged_requirements text[] default '{}') returns jsonb
+create function public.learning_create_instance(p_definition_id text,p_title text default null,p_state text default 'planned',p_planned_at timestamptz default null,p_notes text default '',p_organizer uuid default null,p_acknowledged_requirements text[] default '{}',p_expected_account_id uuid default auth.uid()) returns jsonb
 language plpgsql security definer set search_path='' as $$
 declare r public.learning_instances;
 begin
- if auth.uid() is null then raise exception 'Not signed in' using errcode='42501'; end if;
+ if auth.uid() is null or p_expected_account_id is distinct from auth.uid() then raise exception 'Account changed' using errcode='42501'; end if;
  perform public.learning_assert_start(p_definition_id,p_organizer,p_acknowledged_requirements);
  if p_state is null or p_state not in ('planned','active') then raise exception 'Invalid initial state' using errcode='22023'; end if;
  insert into public.learning_instances(definition_id,title,state,owner,organizer,planned_at,notes,acknowledged_requirements)
@@ -165,9 +165,10 @@ language sql stable security definer set search_path='' as $$
  from public.learning_instances i join public.learning_definitions d on d.id=i.definition_id
  where auth.uid() is not null and i.id=p_instance_id and i.organizer is not null and i.state in ('planned','active') and d.availability='available' and d.access='public';
 $$;
-create function public.learning_join_instance(p_instance_id uuid,p_acknowledged_requirements text[] default '{}') returns jsonb
+create function public.learning_join_instance(p_instance_id uuid,p_acknowledged_requirements text[] default '{}',p_expected_account_id uuid default auth.uid()) returns jsonb
 language plpgsql security definer set search_path='' as $$
 begin
+ if auth.uid() is null or p_expected_account_id is distinct from auth.uid() then raise exception 'Account changed' using errcode='42501'; end if;
  perform 1 from public.learning_instances where id=p_instance_id for update;
  if public.learning_get_join_preview(p_instance_id) is null then raise exception 'Invitation unavailable' using errcode='42501'; end if;
  if not exists(select 1 from public.learning_instances i join public.learning_definitions d on d.id=i.definition_id where i.id=p_instance_id
@@ -175,10 +176,11 @@ begin
  insert into public.learning_instance_participants(instance_id,account_id) values(p_instance_id,auth.uid()) on conflict do nothing;
  return public.learning_instance_json(p_instance_id);
 end $$;
-create function public.learning_update_instance(p_instance_id uuid,p_patch jsonb default '{}') returns jsonb
+create function public.learning_update_instance(p_instance_id uuid,p_patch jsonb default '{}',p_expected_account_id uuid default auth.uid()) returns jsonb
 language plpgsql security definer set search_path='' as $$
 declare i public.learning_instances; s text;
 begin
+ if auth.uid() is null or p_expected_account_id is distinct from auth.uid() then raise exception 'Account changed' using errcode='42501'; end if;
  select * into i from public.learning_instances where id=p_instance_id for update;
  if auth.uid() is null or coalesce(i.organizer,i.owner) is distinct from auth.uid() then raise exception 'Only session controller may update' using errcode='42501'; end if;
  if p_patch-'title'-'notes'-'planned_at'-'state'<>'{}'::jsonb then raise exception 'Unknown instance patch field'; end if;
@@ -193,10 +195,11 @@ language sql stable security definer set search_path='' as $$
  select p.* from public.learning_participations p where auth.uid() is not null and
  (p_instance_id is null or p.instance_id=p_instance_id) and (p.account_id=auth.uid() or (p_instance_id is not null and public.learning_can_review(p.instance_id))) order by p.created_at desc;
 $$;
-create function public.learning_complete_instance(p_instance_id uuid,p_method text,p_reflection text default '',p_artifact_url text default null,p_submission_id uuid default null) returns public.learning_participations
+create function public.learning_complete_instance(p_instance_id uuid,p_method text,p_reflection text default '',p_artifact_url text default null,p_submission_id uuid default null,p_expected_account_id uuid default auth.uid()) returns public.learning_participations
 language plpgsql security definer set search_path='' as $$
 declare i public.learning_instances; d public.learning_definitions; r public.learning_participations; old public.learning_participations;
 begin
+ if auth.uid() is null or p_expected_account_id is distinct from auth.uid() then raise exception 'Account changed' using errcode='42501'; end if;
  select * into i from public.learning_instances where id=p_instance_id for update;
  if auth.uid() is null or not exists(select 1 from public.learning_instance_participants where instance_id=i.id and account_id=auth.uid()) then raise exception 'Membership required' using errcode='42501'; end if;
  -- Existing members may report/resubmit after the session ends; joining is
@@ -212,10 +215,11 @@ begin
  on conflict(instance_id,account_id) do update set method=excluded.method,status=excluded.status,reflection=excluded.reflection,artifact_url=excluded.artifact_url,submission_id=excluded.submission_id,feedback=null,verified_by=null,updated_at=now() returning * into r;
  return r;
 end $$;
-create function public.learning_verify_participation(p_participation_id uuid,p_status text,p_feedback text default '') returns public.learning_participations
+create function public.learning_verify_participation(p_participation_id uuid,p_status text,p_feedback text default '',p_expected_account_id uuid default auth.uid()) returns public.learning_participations
 language plpgsql security definer set search_path='' as $$
 declare r public.learning_participations;
 begin
+ if auth.uid() is null or p_expected_account_id is distinct from auth.uid() then raise exception 'Account changed' using errcode='42501'; end if;
  select * into r from public.learning_participations where id=p_participation_id for update;
  if auth.uid() is null or r.id is null or r.account_id=auth.uid() or not public.learning_can_review(r.instance_id) then raise exception 'Verification forbidden' using errcode='42501'; end if;
  if p_status is null or p_status not in ('verified','changes_requested') or r.status not in ('pending','completed') then raise exception 'Invalid verification transition' using errcode='22023'; end if;
@@ -266,11 +270,11 @@ create policy learning_linked_storage_read on storage.objects for select to auth
 
 -- Stable guest source keys survive an HTTP timeout after commit. Retries never
 -- overwrite existing account work or reuse another account's imported ids.
-create function public.learning_import_guest(p_payload jsonb) returns jsonb
+create function public.learning_import_guest(p_payload jsonb,p_expected_account_id uuid default auth.uid()) returns jsonb
 language plpgsql security definer set search_path='' as $$
 declare item jsonb; part jsonb; i public.learning_instances; d public.learning_definitions; source text; n int:=0; m int:=0; ack text[];
 begin
- if auth.uid() is null then raise exception 'Not signed in' using errcode='42501'; end if;
+ if auth.uid() is null or p_expected_account_id is distinct from auth.uid() then raise exception 'Account changed' using errcode='42501'; end if;
  if jsonb_typeof(p_payload->'instances') is distinct from 'array' or jsonb_typeof(p_payload->'participations') is distinct from 'array' then raise exception 'Invalid import'; end if;
  -- Serialize same-account imports including timeout retries and duplicate keys.
  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(auth.uid()::text,0));
@@ -284,7 +288,11 @@ begin
   values(d.id,coalesce(item->>'title',d.id),item->>'state',auth.uid(),nullif(item->>'plannedAt','')::timestamptz,coalesce(item->>'notes',''),ack,source)
   on conflict(owner,guest_source) do nothing;
   select * into i from public.learning_instances where owner=auth.uid() and guest_source=source;
-  if i.definition_id<>d.id then raise exception 'Import identity conflict'; end if;
+  if i.definition_id<>d.id or i.title is distinct from coalesce(item->>'title',d.id)
+   or i.state is distinct from item->>'state' or i.notes is distinct from coalesce(item->>'notes','')
+   or i.planned_at is distinct from nullif(item->>'plannedAt','')::timestamptz
+   or i.acknowledged_requirements is distinct from ack or i.organizer is not null then
+   raise exception 'Import conflicts with existing account work; guest work retained' using errcode='23505'; end if;
   insert into public.learning_instance_participants(instance_id,account_id) values(i.id,auth.uid()) on conflict do nothing;
   n:=n+1;
  end loop;
@@ -296,6 +304,11 @@ begin
   insert into public.learning_participations(instance_id,definition_id,account_id,method,status,reflection,artifact_url)
   values(i.id,i.definition_id,auth.uid(),part->>'method',case when part->>'method'='self-report' then 'completed' else 'pending' end,coalesce(part->>'reflection',''),nullif(btrim(part->>'artifactUrl'),''))
   on conflict(instance_id,account_id) do nothing;
+  if exists(select 1 from public.learning_participations p where p.instance_id=i.id and p.account_id=auth.uid() and
+   (p.method is distinct from part->>'method' or p.reflection is distinct from coalesce(part->>'reflection','')
+   or p.artifact_url is distinct from nullif(btrim(part->>'artifactUrl'),'') or p.submission_id is not null
+   or p.status is distinct from case when part->>'method'='self-report' then 'completed' else 'pending' end)) then
+   raise exception 'Import conflicts with existing account completion; guest work retained' using errcode='23505'; end if;
   m:=m+1;
  end loop;
  return jsonb_build_object('instances',n,'participants',n,'participations',m);
@@ -309,4 +322,4 @@ do $$ declare f record; begin
  execute format('revoke all on function %s from public,anon,authenticated',f.signature);
  end loop;
 end $$;
-grant execute on function public.learning_list_review_queue(),public.learning_can_read_evidence(uuid),public.learning_get_evidence_reference(uuid),public.learning_can_read(uuid),public.learning_can_review(uuid),public.learning_save_profile(text,text[]),public.learning_create_instance(text,text,text,timestamptz,text,uuid,text[]),public.learning_get_instance(uuid),public.learning_list_instances(boolean),public.learning_get_join_preview(uuid),public.learning_join_instance(uuid,text[]),public.learning_update_instance(uuid,jsonb),public.learning_list_participations(uuid),public.learning_complete_instance(uuid,text,text,text,uuid),public.learning_verify_participation(uuid,text,text),public.learning_import_guest(jsonb) to authenticated;
+grant execute on function public.learning_list_review_queue(),public.learning_can_read_evidence(uuid),public.learning_get_evidence_reference(uuid),public.learning_can_read(uuid),public.learning_can_review(uuid),public.learning_save_profile(text,text[],uuid),public.learning_create_instance(text,text,text,timestamptz,text,uuid,text[],uuid),public.learning_get_instance(uuid),public.learning_list_instances(boolean),public.learning_get_join_preview(uuid),public.learning_join_instance(uuid,text[],uuid),public.learning_update_instance(uuid,jsonb,uuid),public.learning_list_participations(uuid),public.learning_complete_instance(uuid,text,text,text,uuid,uuid),public.learning_verify_participation(uuid,text,text,uuid),public.learning_import_guest(jsonb,uuid) to authenticated;

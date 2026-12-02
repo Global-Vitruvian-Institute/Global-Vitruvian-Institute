@@ -13,7 +13,7 @@
  * throws into the page.
  */
 import {
-  el, button, section, facts, badge, caption, formatDate, checkbox, showEmpty,
+  el, button, section, facts, badge, caption, formatDate, checkbox,
 } from './ui-kit.js';
 import { ACCOUNT_TYPES, SELF_SELECTABLE_ROLES } from './learning-model.js';
 import { trackerStatus } from './activities-ui.js';
@@ -204,7 +204,10 @@ export function createMeUi({
         if (destroyed || token !== generation || accountId() !== id) return;
         announce('Account type and roles saved.');
         await refresh();
-        if (!destroyed && accountId() === id) onChange();
+        if (!destroyed && accountId() === id) {
+          host?.querySelector('.me-profile-editor > summary')?.focus?.({ preventScroll: true });
+          onChange();
+        }
       } catch (failure) {
         if (token === generation && accountId() === id) error.textContent = failure?.message ?? 'Account changes could not be saved.';
       } finally { busy = false; save.disabled = false; }
@@ -215,9 +218,12 @@ export function createMeUi({
     return node;
   }
 
-  function buildCredentials(participations) {
+  function buildCredentials(participations, instances = []) {
     const node = section('Credentials', 'page-section me-credentials');
-    const summary = summarizeParticipations(participations ?? [], definitions);
+    const known = new Set(definitions.map(definition => definition.id));
+    const historical = (instances ?? []).filter(instance => !known.has(instance.definitionId))
+      .map(instance => ({ id: instance.definitionId, title: instance.title }));
+    const summary = summarizeParticipations(participations ?? [], [...definitions, ...historical]);
 
     const list = el('ul', 'me-credential-list');
     if (summary.credentials.length) {
@@ -239,8 +245,7 @@ export function createMeUi({
       }
       node.append(list);
     } else {
-      showEmpty(list, 'No completion credentials yet. Completed self-reports and verified participation appear here.');
-      node.append(list);
+      node.append(caption('No completion credentials yet. Completed self-reports and verified participation appear here.', 'page-empty'));
     }
 
     const counts = el('div', 'me-counts');
@@ -304,7 +309,7 @@ export function createMeUi({
     if (destroyed || token !== generation || accountId() !== id || host !== container) return;
     const fallbackProfile = { accountType: 'learner', roles: [], qualifications: [] };
     const fragment = document.createDocumentFragment();
-    fragment.append(buildCredentials(participations.value));
+    fragment.append(buildCredentials(participations.value, instances.value));
     fragment.append(buildQualifications(profile.value ?? fallbackProfile));
     fragment.append(buildActivities(instances.value, participations.value));
     fragment.append(buildIdentity(profile.value ?? fallbackProfile, Boolean(id), id, token));

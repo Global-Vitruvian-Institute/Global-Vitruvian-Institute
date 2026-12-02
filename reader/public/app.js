@@ -776,7 +776,8 @@ function ensureLearning() {
     ]) learning[method] = (...args) => {
       const identityFirst = ['getProfile', 'saveProfile', 'importGuest', 'credentialsFor', 'isStaff'].includes(method);
       const optionsFirst = ['listInstances', 'listParticipations', 'listReviewQueue', 'createInstance'].includes(method);
-      const id = identityFirst ? args[0] : (optionsFirst ? args[0] : args[1])?.accountId;
+      const id = identityFirst ? args[0]
+        : (optionsFirst ? args[0] : method === 'updateInstance' ? args[2] : args[1])?.accountId;
       return id ? persistence.then(store => store[method](...args)) : guest[method](...args);
     };
     const deps = {

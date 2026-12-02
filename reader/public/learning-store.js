@@ -18,6 +18,7 @@
  */
 import {
   LearningError,
+  COMPLETION_METHODS,
   LEARNING_DEFINITIONS,
   assertStateTransition,
   checkInstanceStart,
@@ -42,6 +43,7 @@ export const GUEST_LEARNING_DISCLOSURE =
   + 'It stays separate from every account until you sign in and import it.';
 
 const GUEST_VERSION = 1;
+const guestImportLocks = new WeakMap();
 function encode(value) {
   return encodeURIComponent(String(value));
 }
@@ -50,6 +52,10 @@ function pick(source, keys) {
   const out = {};
   for (const key of keys) if (source?.[key] !== undefined) out[key] = source[key];
   return out;
+}
+
+function sameFields(a, b, keys) {
+  return keys.every(key => JSON.stringify(a[key] ?? null) === JSON.stringify(b[key] ?? null));
 }
 
 function safeStorage(scope) {
@@ -161,7 +167,7 @@ export function createLearningStore({
   }
 
   function validateInstance(record) {
-    definitionFor(record.definitionId);
+    requireLearning(typeof record.definitionId === 'string' && record.definitionId.length > 0, 'Invalid persisted activity.');
     requireLearning(typeof record.id === 'string' && typeof record.ownerId === 'string'
       && typeof record.title === 'string' && typeof record.notes === 'string' && isInstanceState(record.state)
       && (!record.organizerId || record.organizerId === record.ownerId), 'Invalid persisted instance.');
@@ -169,9 +175,9 @@ export function createLearningStore({
   }
 
   function validateParticipation(record) {
-    const definition = definitionFor(record.definitionId);
+    requireLearning(typeof record.definitionId === 'string' && record.definitionId.length > 0, 'Invalid persisted activity.');
     requireLearning(typeof record.id === 'string' && typeof record.instanceId === 'string' && typeof record.accountId === 'string'
-      && definition.completionMethods.includes(record.method) && isParticipationStatus(record.status)
+      && COMPLETION_METHODS.includes(record.method) && isParticipationStatus(record.status)
       && (record.status !== 'completed' || record.method === 'self-report')
       && (!['verified', 'changes_requested'].includes(record.status) || (record.verifiedBy && record.verifiedBy !== record.accountId)), 'Invalid persisted participation.');
     normalizeArtifactUrl(record.artifactUrl);
@@ -374,6 +380,7 @@ export function createLearningStore({
 
     if (remote) {
       const payload = await callRpc('learning_save_profile', {
+        p_expected_account_id: accountId,
         p_account_type: next.accountType,
         p_roles: next.roles,
       });
@@ -489,6 +496,7 @@ export function createLearningStore({
     }
     if (remote) {
       const payload = await callRpc('learning_create_instance', {
+        p_expected_account_id: scope.id,
         p_definition_id: definition.id,
         p_title: instance.title,
         p_state: state,
@@ -541,7 +549,7 @@ export function createLearningStore({
       if (changes.state !== undefined) p_patch.state = changes.state;
       if (changes.plannedAt !== undefined) p_patch.planned_at = changes.plannedAt;
       if (changes.notes !== undefined) p_patch.notes = changes.notes;
-      const payload = await callRpc('learning_update_instance', { p_instance_id: id, p_patch });
+      const payload = await callRpc('learning_update_instance', { p_instance_id: id, p_patch, p_expected_account_id: scope.id });
       const row = single(payload);
       requireLearning(row?.id, 'The instance update was not saved.', 'STORAGE_ERROR');
       return instanceFromRow(row);
@@ -554,7 +562,7 @@ export function createLearningStore({
     requireLearning(accountId, 'Sign in to join an activity.', 'FORBIDDEN');
     requireAccountPersistence();
     if (remote) {
-      const row = single(await callRpc('learning_join_instance', { p_instance_id: id, p_acknowledged_requirements: acknowledgedRequirements }));
+      const row = single(await callRpc('learning_join_instance', { p_instance_id: id, p_acknowledged_requirements: acknowledgedRequirements, p_expected_account_id: accountId }));
       requireLearning(row?.id, 'Joining failed.', 'STORAGE_ERROR');
       return instanceFromRow(row);
     }
@@ -670,6 +678,7 @@ export function createLearningStore({
       'INVALID_TRANSITION',
     );
     const definition = definitionFor(instance.definitionId);
+    requireLearning(definition.availability === 'available', 'Activity unavailable.', 'FORBIDDEN');
     const method = params.method;
     requireLearning(
       (definition.completionMethods ?? []).includes(method),
@@ -702,6 +711,7 @@ export function createLearningStore({
       }
       const payload = await callRpc('learning_complete_instance', {
         p_instance_id: id,
+        p_expected_account_id: scope.id,
         p_method: method,
         p_reflection: String(params.reflection ?? '').trim(),
         p_artifact_url: normalizeArtifactUrl(params.artifactUrl),
@@ -771,6 +781,7 @@ export function createLearningStore({
     if (remote) {
       const payload = await callRpc('learning_verify_participation', {
         p_participation_id: id,
+        p_expected_account_id: accountId,
         p_status: status,
         p_feedback: String(feedback ?? '').trim(),
       });
@@ -816,6 +827,20 @@ export function createLearningStore({
    * originals in place to retry. Running it again after success is a no-op.
    */
   async function importGuest(accountId) {
+    // Web Locks coordinate cooperating tabs, including different destination accounts.
+    const locks = globalThis.navigator?.locks;
+    if (locks?.request) return locks.request(GUEST_STORAGE_KEY, () => importGuestUnlocked(accountId));
+    // Also serialize store instances sharing storage in non-Web-Locks hosts.
+    if (!storage || typeof storage !== 'object') return importGuestUnlocked(accountId);
+    const previous = guestImportLocks.get(storage) ?? Promise.resolve();
+    const task = previous.catch(() => {}).then(() => importGuestUnlocked(accountId));
+    guestImportLocks.set(storage, task);
+    try { return await task; } finally {
+      if (guestImportLocks.get(storage) === task) guestImportLocks.delete(storage);
+    }
+  }
+
+  async function importGuestUnlocked(accountId) {
     requireLearning(accountId, 'Sign in before importing guest activity.', 'FORBIDDEN');
     requireAccountPersistence();
     const blob = readGuestBlob();
@@ -850,6 +875,7 @@ export function createLearningStore({
 
     if (remote) {
       const imported = single(await callRpc('learning_import_guest', {
+        p_expected_account_id: accountId,
         p_payload: {
           instances: instances.map((instance) => ({ ...instance, ownerId: accountId })),
           participants: participants.map((participant) => ({ ...participant, accountId })),
@@ -861,10 +887,17 @@ export function createLearningStore({
         'The server did not confirm the complete import; guest records were retained.', 'STORAGE_ERROR');
     } else {
       const existingInstances = new Map((await local.readAll('learningInstances')).map(i => [i.id, i]));
-      const existingParticipations = new Set((await local.readAll('learningParticipations')).map(p => p.id));
+      const existingParticipations = new Map((await local.readAll('learningParticipations')).map(p => [p.id, p]));
       for (const instance of instances) {
         const existing = existingInstances.get(`import:${accountId}:${instance.id}`);
-        requireLearning(!existing || (existing.ownerId === accountId && existing.definitionId === instance.definitionId), 'Import identity conflict.', 'FORBIDDEN');
+        requireLearning(!existing || (existing.ownerId === accountId && sameFields(existing, instance,
+          ['definitionId', 'title', 'state', 'notes', 'plannedAt', 'acknowledgedRequirements'])), 'Import conflicts with existing account work; guest work was retained.', 'IMPORT_CONFLICT');
+      }
+      for (const record of participations) {
+        const existing = existingParticipations.get(`import:${accountId}:${record.instanceId}`);
+        requireLearning(!existing || sameFields(existing, record,
+          ['definitionId', 'method', 'status', 'reflection', 'artifactUrl', 'submissionId', 'feedback', 'verifiedBy']),
+        'Import conflicts with existing account completion; guest work was retained.', 'IMPORT_CONFLICT');
       }
       const entries = [
         ...instances.filter(i => !existingInstances.has(`import:${accountId}:${i.id}`)).map((instance) => ({ store: 'learningInstances', record: { ...instance, id: `import:${accountId}:${instance.id}`, ownerId: accountId, updatedAt: nowIso() } })),
@@ -877,14 +910,23 @@ export function createLearningStore({
       await local.writeAll(entries);
     }
 
-    // Success: drop exactly what moved, leaving anything else in the guest blob.
-    const movedInstanceIds = new Set(instances.map((instance) => instance.id));
-    const movedParticipationIds = new Set(participations.map((record) => record.id));
-    for (const id of movedInstanceIds) delete blob.instances[id];
-    for (const id of movedParticipationIds) delete blob.participations[id];
-    for (const participant of participants) delete blob.participants[participant.key];
-    delete blob.profiles[guestId];
-    writeGuestBlob(blob);
+    // Re-read after awaits. An instance and all its dependent records are one
+    // cleanup unit: a new completion/edit must retain its parent and membership.
+    const latest = readGuestBlob();
+    const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    for (const instance of instances) {
+      const id = instance.id;
+      const related = (source, table) => Object.entries(source[table]).filter(([, r]) => r.instanceId === id);
+      if (!equal(latest.instances[id], blob.instances[id])
+        || !equal(related(latest, 'participations'), related(blob, 'participations'))
+        || !equal(related(latest, 'participants'), related(blob, 'participants'))) continue;
+      delete latest.instances[id];
+      for (const [key] of related(blob, 'participations')) delete latest.participations[key];
+      for (const [key] of related(blob, 'participants')) delete latest.participants[key];
+    }
+    if (!Object.values(latest.instances).some(i => i.ownerId === guestId)
+      && equal(latest.profiles[guestId], blob.profiles[guestId])) delete latest.profiles[guestId];
+    writeGuestBlob(latest);
     return counts;
   }
 

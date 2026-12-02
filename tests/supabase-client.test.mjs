@@ -1,6 +1,55 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSupabaseClient, SupabaseError } from '../reader/public/supabase-client.js';
+import { createLearningStore } from '../reader/public/learning-store.js';
+
+for (const operation of ['profile', 'completion', 'upload']) {
+  test(`learning ${operation} binds account A across a paused read/upload and real client session switch to B`, async () => {
+    let release, entered;
+    const paused = new Promise(r => { release = r; });
+    const started = new Promise(r => { entered = r; });
+    const mutations = [];
+    const instance = { id: 'session', definition_id: 'activity', title: 'Stored', state: 'active', owner: 'A', participant_ids: ['A', 'B'] };
+    const response = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+    const client = createSupabaseClient({
+      url: 'https://synthetic.supabase.test', publishableKey: 'test', storage: memoryStorage(),
+      fetchImpl: async (url, options) => {
+        const path = new URL(url).pathname;
+        if (path === '/auth/v1/verify') {
+          const id = JSON.parse(options.body).email.startsWith('a') ? 'A' : 'B';
+          return response({ access_token: id, refresh_token: id, expires_in: 3600, user: { id } });
+        }
+        if ((operation === 'profile' && path.endsWith('/learning_profiles'))
+          || (operation === 'completion' && path.endsWith('/learning_get_instance'))) {
+          entered(); await paused;
+        }
+        if (path.endsWith('/learning_profiles') || path.endsWith('/learning_qualifications')) return response([]);
+        if (path.endsWith('/learning_get_instance')) return response(instance);
+        if (path.endsWith('/learning_list_participations')) return response([]);
+        const args = JSON.parse(options.body);
+        mutations.push({ path, args, authorization: options.headers.authorization });
+        assert.equal(args.p_expected_account_id, 'A');
+        assert.equal(options.headers.authorization, 'Bearer B');
+        return new Response(JSON.stringify({ message: 'Account changed', code: '42501' }), { status: 403 });
+      },
+    });
+    await client.verifyOtp('a@example.test', '123456');
+    const learning = createLearningStore({ store: { client,
+      async createSubmission(input) {
+        assert.equal(input.accountId, 'A'); entered(); await paused;
+        return { id: 'submission-A' };
+      },
+    }, definitions: [{ id: 'activity', availability: 'available', completionMethods: ['self-report', 'evidence'] }] });
+    const pending = operation === 'profile' ? learning.saveProfile('A', { roles: ['organizer'] })
+      : learning.completeInstance('session', { accountId: 'A', method: operation === 'upload' ? 'evidence' : 'self-report',
+        reflection: 'A reflection', ...(operation === 'upload' ? { evidence: [{ name: 'synthetic.txt' }] } : {}) });
+    await started;
+    await client.verifyOtp('b@example.test', '123456');
+    release();
+    await assert.rejects(pending, e => e.code === '42501');
+    assert.equal(mutations.length, 1);
+  });
+}
 
 function memoryStorage() {
   const data = new Map();

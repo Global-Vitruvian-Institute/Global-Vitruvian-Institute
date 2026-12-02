@@ -3491,6 +3491,7 @@ async function enableOrganizer(page, email) {
   await account.locator('#me-account-type-educator-organizer').check();
   await account.getByRole('button', { name: 'Save account type and roles', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#status').textContent === 'Account type and roles saved.');
+  await page.waitForFunction(() => document.activeElement?.matches('.me-profile-editor > summary'));
   await goToSection(page, 'organize'); await waitForOrganize(page);
   await organizeBody(page).locator('#organize-definition').waitFor();
 }
@@ -3507,6 +3508,13 @@ async function createOrganizedSession(page) {
   await body.locator('#organize-instance-notes').fill('Bring a timer.');
   await body.getByRole('button', { name: 'Create instance', exact: true }).click();
   await body.locator('#organize-invitation').waitFor();
+  await body.locator('#organize-instance-title').fill('Updated synthetic listening session');
+  await body.locator('#organize-instance-notes').fill('Bring a timer and one ordinary topic.');
+  await body.getByRole('button', { name: 'Save instance', exact: true }).click();
+  await body.getByRole('heading', { name: 'Updated synthetic listening session' }).waitFor();
+  await body.getByLabel('Change state', { exact: true }).selectOption('active');
+  await body.getByRole('button', { name: 'Update state', exact: true }).click();
+  await body.getByText('Active', { exact: true }).waitFor();
   return body.locator('#organize-invitation').inputValue();
 }
 
@@ -3658,6 +3666,7 @@ test('an organizer invites a participant, reviews uploaded evidence, requests ch
     await page.goto(`/?view=organize&instance=${encodeURIComponent(instance)}`); await waitForOrganize(page);
     await organizeBody(page).getByRole('button', { name: 'Save decision', exact: true }).click();
     await organizeBody(page).getByText('Verified participation', { exact: true }).waitFor();
+    assert.equal(await organizeBody(page).getByText('Active', { exact: true }).count(), 1, 'verification does not finish the organizer-controlled instance');
     await signOutLearning(page); await signInFromAccount(page, 'participant@example.test');
     await accountBody(page).locator('.me-credentials').getByText('Listening exchange', { exact: true }).waitFor();
     assert.match(await accountBody(page).locator('.me-credentials').innerText(), /Verified participation/);
@@ -3685,6 +3694,35 @@ test('independent evidence reaches the issued reviewer queue without granting st
     await signOutLearning(page); await signInFromAccount(page, 'independent@example.test');
     await accountBody(page).locator('.me-credentials').getByText('Community observation project', { exact: true }).waitFor();
     assert.match(await accountBody(page).locator('.me-credentials').innerText(), /Verified participation/);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('withdrawing a definition preserves saved notes, participation and credentials', { skip: !playwright }, async () => {
+  const { context, page, errors } = await openPage();
+  try {
+    await signInFromAccount(page, 'historical@example.test');
+    await page.goto('/?view=activities&activity=Breath'); await waitForActivities(page);
+    await activitiesBody(page).getByRole('button', { name: 'Start now' }).click();
+    await activitiesBody(page).getByRole('button', { name: 'Begin activity' }).click();
+    await activitiesBody(page).locator('#activity-reflection').waitFor();
+    await activitiesBody(page).locator('details:has(#activity-working-notes) > summary').click();
+    await activitiesBody(page).locator('#activity-working-notes').fill('Saved working notes from the earlier activity.');
+    await activitiesBody(page).getByRole('button', { name: 'Save notes and plan' }).click();
+    await page.waitForFunction(() => document.querySelector('#status').textContent === 'Plan and notes saved.');
+    await activitiesBody(page).locator('#activity-reflection').fill('Saved reflection from the earlier activity.');
+    await activitiesBody(page).getByRole('button', { name: 'Save completion', exact: true }).click();
+    await activitiesBody(page).getByText('Self-reported completion. Added to your credentials.', { exact: true }).waitFor();
+    const data = JSON.parse(await readFile(join(repoRoot, 'dist', 'notes.json'), 'utf8'));
+    data.bootstrap.activities = data.bootstrap.activities.filter(d => d.id !== 'Breath');
+    await page.route('**/notes.json', route => route.fulfill({ json: data }));
+    await page.reload(); await waitForActivities(page);
+    assert.match(await activitiesBody(page).innerText(), /This activity is archived/);
+    assert.match(await activitiesBody(page).innerText(), /Saved working notes from the earlier activity/);
+    assert.match(await activitiesBody(page).innerText(), /Saved reflection from the earlier activity/);
+    assert.equal(await activitiesBody(page).getByRole('button', { name: 'Save completion', exact: true }).count(), 0);
+    await page.locator('#login-link').click(); await waitForAccountView(page);
+    await accountBody(page).locator('.me-credentials').getByText('Breath', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
